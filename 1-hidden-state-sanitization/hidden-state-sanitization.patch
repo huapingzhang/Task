@@ -1,0 +1,95 @@
+diff --git a/tests/unit/test_step_overhead.py b/tests/unit/test_step_overhead.py
+index 8c6706cc4e020a138fd948dc6305ba08050d93f6..e7058b231414c08191bab3f4acce4da2d2d8b67b 100644
+--- a/tests/unit/test_step_overhead.py
++++ b/tests/unit/test_step_overhead.py
+@@ -133,6 +133,64 @@ def test_sanitizing_does_not_read_debug_counters_back_to_cpu(monkeypatch):
+     assert result["attention_mask"].tolist() == [[0., 1.]]
+ 
+ 
++@pytest.mark.parametrize(
++    "device,dtype",
++    [
++        ("cpu", torch.bfloat16),
++        ("cpu", torch.float16),
++        ("cpu", torch.float32),
++        ("cpu", torch.float64),
++        ("npu", torch.bfloat16),
++    ],
++)
++@pytest.mark.parametrize("clip_value", [None, 100.25])
++def test_hidden_row_sanitization_matches_full_precision_scan(device, dtype, clip_value):
++    if device == "npu":
++        pytest.importorskip("torch_npu")
++        if not torch.npu.is_available():
++            pytest.skip("Ascend NPU unavailable")
++
++    trainer, _ = _trainer()
++    trainer.rank = 0
++    features = torch.ones((2, 5, 2, 3), device=device, dtype=dtype).transpose(-1, -2)
++    features[0, 1, 0, 0] = float("nan")
++    features[0, 2, 1, 0] = float("inf")
++    features[0, 3, 0, 1] = float("-inf")
++    features[0, 4, 2, 0] = 102.0
++    features[1, 0, 0, 0] = -103.0
++    features[1, 1, 0, 0] = 100.25
++    features[1, 2, 1, 1] = -100.25
++    original = features.clone()
++    expected_bad = ~torch.isfinite(features).flatten(start_dim=2).all(dim=-1)
++    expected = torch.nan_to_num(features, nan=0.0, posinf=0.0, neginf=0.0)
++    if clip_value is not None:
++        expected_bad |= (
++            expected.float().abs().flatten(start_dim=2).amax(dim=-1) > clip_value
++        )
++        expected = expected.clamp(-clip_value, clip_value)
++
++    actual, actual_bad = trainer._sanitize_sequence_tensor(
++        features, "hidden_states", clip_value
++    )
++    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
++    torch.testing.assert_close(actual_bad, expected_bad)
++    torch.testing.assert_close(features, original, atol=0, rtol=0, equal_nan=True)
++
++
++def test_sanitization_preserves_gradients_for_trainable_inputs():
++    trainer, _ = _trainer()
++    trainer.rank = 0
++    features = torch.tensor([[[-101.0, 50.0, 100.0, float("nan")]]], requires_grad=True)
++    reference = torch.nan_to_num(features, nan=0.0, posinf=0.0, neginf=0.0).clamp(
++        -100.0, 100.0
++    )
++    (expected_grad,) = torch.autograd.grad(reference.sum(), features)
++
++    sanitized, _ = trainer._sanitize_sequence_tensor(features, "hidden_states", 100.0)
++    (actual_grad,) = torch.autograd.grad(sanitized.sum(), features)
++    torch.testing.assert_close(actual_grad, expected_grad, atol=0, rtol=0)
++
++
+ def _metrics_function():
+     path = ROOT / "verl_speco/trainer/draft_training_loop.py"
+     tree = ast.parse(path.read_text(encoding="utf-8"))
+diff --git a/verl_speco/trainer/base_trainer.py b/verl_speco/trainer/base_trainer.py
+index de40de21cd6ebc858a64f1f5cc9d51f5305e52ea..558090c7e632abd9d6c142e6a352e95f3f1d00f9 100644
+--- a/verl_speco/trainer/base_trainer.py
++++ b/verl_speco/trainer/base_trainer.py
+@@ -5047,11 +5047,16 @@ class DrafterBaseTrainer:
+         safe_tensor = torch.nan_to_num(tensor, nan=0.0, posinf=0.0, neginf=0.0)
+ 
+         if clip_value is not None:
+-            row_abs_max = (
+-                safe_tensor.detach().float().abs().flatten(start_dim=2).amax(dim=-1)
+-            )
+-            bad_rows = bad_rows | (row_abs_max > clip_value)
+-            safe_tensor = safe_tensor.clamp(min=-clip_value, max=clip_value)
++            # Reduce in the feature dtype so only per-row extrema are cast to
++            # FP32. This preserves the threshold comparison without allocating
++            # full-sized FP32 cast and absolute-value buffers.
++            row_min, row_max = torch.aminmax(
++                safe_tensor.detach().flatten(start_dim=2), dim=-1
++            )
++            bad_rows |= (row_min.float() < -clip_value) | (row_max.float() > clip_value)
++            # nan_to_num allocated this buffer, so clipping cannot modify the
++            # caller's features or an aliased reference payload.
++            safe_tensor.clamp_(min=-clip_value, max=clip_value)
+ 
+         if logger.isEnabledFor(logging.DEBUG):
+             dropped_rows = int(bad_rows.detach().sum().cpu().item())
