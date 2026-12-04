@@ -1,0 +1,67 @@
+diff --git a/docs/usage.md b/docs/usage.md
+index 39b99a33385839021854536576c680ea6b18fb46..f631f3074b5fe0e5700be47039dedb028f2e44e0 100644
+--- a/docs/usage.md
++++ b/docs/usage.md
+@@ -489,6 +489,11 @@ must first be converted with `python -m verl_speco.vllm_hidden_states_generate`;
+ target-model replay and the in-process vLLM request pipeline are no longer
+ training modes. The subprocess Producer/Consumer runtime has been removed.
+ 
++For the direct torchrun launcher, `speco.draft_training.standalone=true`
++selects automatic single-node rendezvous. Set it to `false` or omit it
++when specifying `speco.draft_training.master_addr` or
++`speco.draft_training.master_port` for a fixed rendezvous.
++
+ Set the same model, dataset, drafter, checkpoint, GPU, and optimization values
+ used by ordinary standalone training near the top of the script. Transport
+ identity, Ray/TQ connection settings, and the Producer/Consumer lifecycle are
+diff --git a/tests/unit/test_draft_train_launcher.py b/tests/unit/test_draft_train_launcher.py
+index 78275098fe94b6f2ee886526f155e6c247857276..40d77d7df056323cda967fee913897a6eb85a18e 100644
+--- a/tests/unit/test_draft_train_launcher.py
++++ b/tests/unit/test_draft_train_launcher.py
+@@ -114,6 +114,29 @@ def test_launcher_uses_explicit_port_without_standalone() -> None:
+     assert "--standalone" not in command
+ 
+ 
++@pytest.mark.parametrize(
++    "master_overrides",
++    [
++        ("master_addr=127.0.0.1",),
++        ("master_port=29511",),
++        ("master_addr=127.0.0.1", "master_port=29511"),
++    ],
++    ids=["address", "port", "address-and-port"],
++)
++def test_launcher_rejects_standalone_with_fixed_rendezvous(master_overrides) -> None:
++    config = resolve_launch_config(
++        [
++            "speco.draft_training.standalone=true",
++            *(f"speco.draft_training.{override}" for override in master_overrides),
++        ]
++    )
++
++    with pytest.raises(
++        ValueError, match=r"standalone=true cannot be combined with master_addr or master_port"
++    ):
++        build_torch_distributed_command(config, [], python_executable="python")
++
++
+ def test_launcher_rejects_standalone_multinode() -> None:
+     with pytest.raises(ValueError, match="standalone=true requires nnodes=1"):
+         resolve_launch_config(
+diff --git a/verl_speco/draft_train_launcher.py b/verl_speco/draft_train_launcher.py
+index 98d10bbfa229a7eb8b074ddbac1f4fa75b60824f..cf0b1a31930ac03c7c7262ec682848c4d1829e6f 100644
+--- a/verl_speco/draft_train_launcher.py
++++ b/verl_speco/draft_train_launcher.py
+@@ -209,6 +209,12 @@ def build_torch_distributed_command(
+         f"--nproc_per_node={config.nproc_per_node}",
+     ]
+     if config.standalone:
++        if config.master_addr is not None or config.master_port is not None:
++            raise ValueError(
++                "standalone=true cannot be combined with master_addr or master_port. "
++                "Set speco.draft_training.standalone=false to use a fixed rendezvous, "
++                "or omit master_addr and master_port for automatic rendezvous."
++            )
+         command.append("--standalone")
+     else:
+         if config.node_rank is not None:
