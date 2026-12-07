@@ -1,163 +1,111 @@
-# [Bug][Standalone] Exported DSpark checkpoints keep a stale loss recipe in config metadata
+# [Bug][Standalone] JSONL feature store ingests producer sidecar files as training shards
 
 ## Environment
 
 - Repository: `verl-project/verl-SpeCo`
 - Revision: `bad93cf865255f8f8f34ae6bf869cf46d2ae64c1` (current `main`)
-- Python 3.12; the reproduction runs on CPU and does not need a model, NPU, or Ray.
+- Python 3.12; the reproduction runs on CPU and does not need an NPU or a model.
 
 ## What happens
 
-When a standalone DSpark run starts from an existing drafter checkpoint and the
-launcher overrides the loss recipe (for example
-`dspark_l1_loss_alpha=0.45`, `dspark_loss_decay_gamma=4.0`), the optimizer uses
-the override because the backend applies it to `DSparkTrainingModel`
-(`verl_speco/backends/dspark_trainer_backend.py:2008-2014`,
-`:2051-2056`, `:2067-2072`).
+`JsonlTokenReplayFeatureStore` accepts either a single JSONL file or a directory
+of JSONL shards. In directory mode it discovers inputs with:
 
-The exported checkpoint metadata does not follow:
+```python
+files = sorted(self.path.glob("*.jsonl"))
+```
 
-- `_rewrite_standalone_block_runtime_config()` loads the serialized training
-  config and only fills **missing** alias keys
-  (`verl_speco/trainer/draft_training_loop.py:3710`,
-  `_fill_if_missing` at `:3457`).
-- The source drafter config still carries the old recipe, and
-  `DSparkConfig.to_dict()` merges `_source_checkpoint_config` over the flat
-  config (`verl_speco/models/dspark/configuration_dspark.py:103-117`).
-- The nested `dspark_config` child is likewise left at its serialized values.
+The standalone data generator writes failed requests and discarded samples
+next to the training output:
 
-Result: `config.json` (top level and nested `dspark_config`) and
-`speco_training_config.json` claim the old objective, while the weights were
-trained with the override. The checkpoint provenance is self-contradictory.
+- `standalone_data_generate.py:628` opens `<output_path>.errors.jsonl`
+- `examples/glm53-train/generate_responses.py:477-478` also creates
+  `<output_path>.errors.jsonl` and `<output_path>.discarded.jsonl`
 
-Discovery: https://github.com/verl-project/verl-SpeCo/blob/bad93cf865255f8f8f34ae6bf869cf46d2ae64c1/verl_speco/trainer/draft_training_loop.py#L3710-L3890
-Source merge: https://github.com/verl-project/verl-SpeCo/blob/bad93cf865255f8f8f34ae6bf869cf46d2ae64c1/verl_speco/models/dspark/configuration_dspark.py#L103-L117
-Active override: https://github.com/verl-project/verl-SpeCo/blob/bad93cf865255f8f8f34ae6bf869cf46d2ae64c1/verl_speco/backends/dspark_trainer_backend.py#L2008-L2014
+Both names end in `.jsonl`, so pointing `feature_store.path` at the output
+directory (a supported input mode) indexes these sidecars as replay samples.
+They do not contain `input_ids`/`loss_mask` or `conversations`, so reading
+them fails with `KeyError` (or `JSONDecodeError` for a partially written
+record). The failure happens at read time, after the bad keys have already
+entered the sample sequence.
+
+- Discovery: https://github.com/verl-project/verl-SpeCo/blob/bad93cf865255f8f8f34ae6bf869cf46d2ae64c1/verl_speco/trainer/feature_store.py#L914-L921
+- Producer: https://github.com/verl-project/verl-SpeCo/blob/bad93cf865255f8f8f34ae6bf869cf46d2ae64c1/verl_speco/standalone_data_generate.py#L628
+- Example sidecars: https://github.com/verl-project/verl-SpeCo/blob/bad93cf865255f8f8f34ae6bf869cf46d2ae64c1/examples/glm53-train/generate_responses.py#L477-L478
 
 ## Minimal reproduction
-
-The source checkpoint and the freshly saved training config both contain the
-stale recipe (`0.9/7.0`). The live training wrapper holds the override
-(`0.45/4.0`). Exporting the checkpoint keeps the stale values:
 
 ```bash
 git clone https://github.com/verl-project/verl-SpeCo.git
 cd verl-SpeCo
 git checkout bad93cf865255f8f8f34ae6bf869cf46d2ae64c1
 PYTHONPATH="$PWD" python - <<'PY'
-import json
-import tempfile
 from pathlib import Path
-from types import SimpleNamespace
+import tempfile
 
-from verl_speco.trainer.draft_training_loop import (
-    _rewrite_standalone_block_runtime_config,
+from verl_speco.trainer.feature_store import JsonlTokenReplayFeatureStore
+
+root = Path(tempfile.mkdtemp(prefix="speco-jsonl-sidecar-"))
+(root / "samples.jsonl").write_text(
+    '{"input_ids":[1,2,3],"loss_mask":[0,1,1]}\n'
 )
+(root / "samples.jsonl.errors.jsonl").write_text('{"error":"request failed"}\n')
+(root / "samples.jsonl.discarded.jsonl").write_text('{"reason":"too long"}\n')
 
-root = Path(tempfile.mkdtemp())
-source = root / "source_dspark"
-checkpoint = root / "draft_step_5"
-source.mkdir()
-checkpoint.mkdir()
-
-stale_recipe = {
-    "l1_loss_alpha": 0.9,
-    "ce_loss_alpha": 0.1,
-    "loss_decay_gamma": 7.0,
-}
-source_config = {
-    "model_type": "dspark",
-    "architectures": ["DSparkDraftModel"],
-    "target_layer_ids": [1, 9, 17],
-    **stale_recipe,
-    "dspark_config": dict(stale_recipe),
-}
-(source / "config.json").write_text(json.dumps(source_config))
-(checkpoint / "config.json").write_text(json.dumps(source_config))
-
-class ActiveDSparkModel:
-    l1_loss_alpha = 0.45
-    ce_loss_alpha = 0.1
-    loss_decay_gamma = 4.0
-
-trainer = SimpleNamespace(
-    backend=SimpleNamespace(model_type="dspark"),
-    model=ActiveDSparkModel(),
-    config=SimpleNamespace(
-        rollout=SimpleNamespace(
-            drafter=SimpleNamespace(model_path=str(source), training={})
-        )
-    ),
-)
-_rewrite_standalone_block_runtime_config(trainer, str(checkpoint))
-
-runtime_config = json.loads((checkpoint / "config.json").read_text())
-sidecar = json.loads((checkpoint / "speco_training_config.json").read_text())
-for name, config in (
-    ("runtime top", runtime_config),
-    ("runtime nested", runtime_config["dspark_config"]),
-    ("sidecar top", sidecar),
-    ("sidecar nested", sidecar["dspark_config"]),
-):
-    print(
-        name,
-        config.get("l1_loss_alpha"),
-        config.get("ce_loss_alpha"),
-        config.get("loss_decay_gamma"),
-    )
+store = JsonlTokenReplayFeatureStore(root, read_only=True)
+print(list(store.iter_keys(shuffle=False)))
+for key in store.iter_keys(shuffle=False):
+    try:
+        store.read(key)
+    except Exception as error:
+        print(key, type(error).__name__, error)
 PY
 ```
 
 Actual output on `bad93cf`:
 
 ```text
-runtime top 0.9 0.1 7.0
-runtime nested 0.9 0.1 7.0
-sidecar top 0.9 0.1 7.0
-sidecar nested 0.9 0.1 7.0
+['samples.jsonl:0', 'samples.jsonl.discarded.jsonl:0', 'samples.jsonl.errors.jsonl:0']
+samples.jsonl.discarded.jsonl:0 KeyError 'jsonl_token_replay sample must contain input_ids/loss_mask or conversations'
+samples.jsonl.errors.jsonl:0 KeyError 'jsonl_token_replay sample must contain input_ids/loss_mask or conversations'
 ```
 
-Expected output: every line should report the optimizer-active recipe
-`0.45 0.1 4.0`.
+Expected: only `samples.jsonl:0` is discovered and read. The sidecars are
+operational logs, not training data.
 
 ## Root cause
 
-Two representations of the same run are never reconciled:
+The directory contract is "every `*.jsonl` file is a training shard". It does
+not account for the producer's sidecar naming. The producer and loader share a
+directory in normal operation, so a legal directory input contains files that
+are not training shards.
 
-1. The optimizer-active values live on the training wrapper
-   (`DSparkTrainingModel.l1_loss_alpha`, `.ce_loss_alpha`,
-   `.loss_decay_gamma`).
-2. The exported config is built from the serialized/source config, and the
-   exporter only fills keys that are absent. It never overwrites the loss
-   recipe with the active values.
-
-`DSparkConfig.to_dict()` additionally re-applies `_source_checkpoint_config`
-over the flat config, so even a config object that was updated in memory can be
-reverted to the source values on save.
-
-## Impact
-
-- Portable checkpoint metadata states a different objective than the weights
-  were trained with.
-- Export/serving/recipe-comparison tooling that reads `dspark_config` or the
-  flat loss fields can report the wrong loss semantics.
-- Rebuilding a run from checkpoint metadata can select a different objective.
-
-This is a metadata/provenance bug; training numerics are correct.
+This does not affect the single-file form (`path=/data/responses.jsonl`).
+It affects directory form (`path=/data`) where the producer's sidecars live
+next to the output.
 
 ## Proposed fix
 
-- Read the optimizer-active recipe from the training wrapper, supporting both
-  plain wrappers and wrappers mutated in place by FSDP2 (`module`,
-  `draft_model`).
-- Write those values into the training sidecar, the runtime config top level,
-  and the nested DSpark variant child, overwriting stale values instead of only
-  filling missing keys.
-- Keep non-DSpark backends unchanged.
+- In directory mode, exclude `<name>.errors.jsonl` and `<name>.discarded.jsonl`.
+- Keep single-file and multi-shard behavior unchanged. An explicit file path is
+  user intent, so it is not filtered; only implicit directory discovery changes.
+
+## Impact
+
+- Directory-mode conversion/training currently fails when the directory
+  contains the generator's sidecars.
+- Users have to point at one exact file or delete the logs before reading.
+- No numerical change; this is an input-discovery fix.
+
+## Related, out of scope
+
+A reader that scans a file while a producer is still appending can still index
+an incomplete trailing record until the write finishes. That needs a separate
+decision about tail-read semantics and is intentionally not changed here, to
+avoid silently dropping a valid final record that has no trailing newline.
 
 ## Acceptance
 
-- New regression covers a stale source config plus an active wrapper; it fails
-  on `bad93cf` and passes with the fix.
-- Existing FSDP2/wrapper and source-config preservation tests still pass.
-- `python -m pytest -q tests/unit/test_draft_training_loop.py` passes.
+- New test covers sidecars skipped in directory mode; normal single-file and
+  multi-shard inputs remain unchanged.
+- `python -m pytest -q tests/unit/test_draft_feature_store.py` passes.
