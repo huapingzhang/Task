@@ -33,6 +33,7 @@ and gradients remain unchanged. No configuration is added.
 - Confirm that the shape and dtype gates are acceptable hardening for a shared
   trainer utility.
 - Review the exact-equality and gate-boundary tests.
+- Review the dtype-representable clipped-gradient and NaN storage-bit tests.
 - Decide whether another captured GLM-5.3 replay is required in addition to
   the available Qwen3-8B DSpark saved-feature A/B.
 
@@ -49,3 +50,7 @@ On A3 `Ascend910_9382`, BF16, feature width 24,576, and clip value `1e4`:
 The 64K result reproduced on a second physical NPU. Profiling confirmed that
 the full-sized `Cast` and `Abs` kernels disappear, reductions execute on NPU,
 and no host fallback or full-sized copy is introduced.
+
+All 198 real saved-feature samples were scanned: 157 exceed the 8M-element
+gate. In a real 20-step replay, the production `hidden_states` tensor used the
+optimized branch on 16/20 steps.

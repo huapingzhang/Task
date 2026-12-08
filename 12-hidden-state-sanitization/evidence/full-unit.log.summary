@@ -1,0 +1,16 @@
+Command:
+python -m pytest -q tests/unit --disable-warnings
+
+Working tree:
+/tmp/task12-final.z4JlTO
+verl-SpeCo@bad93cf + final task-12 patch
+
+Result:
+3457 passed, 5 skipped, 6 failed in 2110.91s
+
+All six failures were Gloo multiprocessing tests with EADDRINUSE or the
+resulting TCPStore timeout. Each failed case passed when rerun alone from the
+same patched worktree; see test-results.md.
+
+Log SHA-256:
+36b6808d676a922627e9fd6388675513f00c2ad0ff7482f456c037ce8daad7d1

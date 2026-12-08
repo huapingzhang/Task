@@ -50,14 +50,37 @@ No CPU fallback or unexpected full-sized copy was observed.
 - Contiguous, transposed, sliced, expanded, clipping-disabled, and three clip
   thresholds are covered.
 - FP32/FP64 and narrow feature widths retain the original path.
-- The caller's input storage remains unchanged, including NaN bit patterns.
-- Exact gradient parity is covered for BF16 and FP16 above the gate.
+- The caller's input storage remains unchanged. BF16/FP16 NaN payloads are
+  compared through a `uint16` storage view.
+- Exact gradient parity is covered for BF16 and FP16 above the gate, using
+  dtype-representable values immediately outside the clip boundary. The tests
+  explicitly check zero gradients at those clipped positions.
 
-Targeted NPU validation: `44 passed, 15 deselected`.
+Commands and results:
 
-Relevant regression: `368 passed, 2 CUDA-only skips`.
+```bash
+# Physical NPU 4 and 5
+ASCEND_RT_VISIBLE_DEVICES=4,5 python -m pytest -q \
+  tests/unit/test_step_overhead.py \
+  -k 'hidden_row_sanitization or large_tensor_sanitization or nan_bit_patterns' \
+  --disable-warnings
+# 46 passed, 15 deselected
 
-Full unit regression: `3458 passed, 8 environment/optional-dependency skips`.
+python -m pytest -q \
+  tests/unit/test_step_overhead.py \
+  tests/unit/test_standalone_final_norm.py \
+  tests/unit/test_standalone_batch_prepare.py \
+  --disable-warnings
+# 370 passed, 2 CUDA-only skips
+```
+
+The prior full-unit run on the implementation before the added NaN storage
+test passed `3458` tests with 8 environment or optional-dependency skips. A
+fresh full-unit run after adding that test produced `3457 passed, 5 skipped,
+6 failed`; all six failures were Gloo multiprocessing TCPStore port collisions
+or resulting timeouts. Each failed case passed when rerun alone from the same
+patched tree. Sanitizer tests did not fail. Details are in
+`evidence/test-results.md`.
 
 ## Real DSpark A/B
 
@@ -82,6 +105,16 @@ temporary memory and latency.
 - GLM-5.3 captured-feature replay remains unmeasured.
 - AI assistance was used. A human submitter must review every changed line,
   rerun the tests, and perform the final duplicate-work check.
+
+## Branch-hit evidence
+
+The complete 198-sample Qwen3-8B DSpark saved-feature store was scanned:
+157 hidden-state samples exceed the 8M-element gate. A traced real-weight
+20-step replay on physical NPU 14 observed `hidden_states` hit the optimized
+branch on 16/20 steps; `target_last_hidden_states` hit it on 1/20. The first
+observed hit was `(1, 496, 20480)`, BF16, `10,158,080` elements.
+
+Detailed evidence is in `evidence/branch-hit.md`.
 
 ## Checklist
 

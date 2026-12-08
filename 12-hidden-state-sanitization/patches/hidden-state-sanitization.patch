@@ -1,8 +1,8 @@
 diff --git a/tests/unit/test_step_overhead.py b/tests/unit/test_step_overhead.py
-index 8c6706c..0ab7b96 100644
+index 8c6706c..90e5e21 100644
 --- a/tests/unit/test_step_overhead.py
 +++ b/tests/unit/test_step_overhead.py
-@@ -133,6 +133,296 @@ def test_sanitizing_does_not_read_debug_counters_back_to_cpu(monkeypatch):
+@@ -133,6 +133,332 @@ def test_sanitizing_does_not_read_debug_counters_back_to_cpu(monkeypatch):
      assert result["attention_mask"].tolist() == [[0., 1.]]
  
  
@@ -258,10 +258,19 @@ index 8c6706c..0ab7b96 100644
 +    trainer.rank = 0
 +    features = torch.ones((2, 1025, 4096), dtype=dtype, requires_grad=True)
 +    assert features.numel() > 8 * 1024 * 1024
++    above = torch.nextafter(
++        torch.tensor(10000.0, dtype=dtype),
++        torch.tensor(float("inf"), dtype=dtype),
++    ).item()
++    below = torch.nextafter(
++        torch.tensor(-10000.0, dtype=dtype),
++        torch.tensor(float("-inf"), dtype=dtype),
++    ).item()
++    assert abs(above) > 10000.0 and abs(below) > 10000.0
 +    with torch.no_grad():
 +        features[0, 0, 0] = float("nan")
-+        features[1, 1, 1] = 10000.5
-+        features[1, 2, 2] = -10000.5
++        features[1, 1, 1] = above
++        features[1, 2, 2] = below
 +
 +    reference = torch.nan_to_num(features, nan=0.0, posinf=0.0, neginf=0.0)
 +    reference_bad = ~torch.isfinite(features).flatten(start_dim=2).all(dim=-1)
@@ -280,6 +289,7 @@ index 8c6706c..0ab7b96 100644
 +    torch.testing.assert_close(actual_bad, reference_bad)
 +    (actual_grad,) = torch.autograd.grad(sanitized.sum(), features)
 +    torch.testing.assert_close(actual_grad, expected_grad, atol=0, rtol=0)
++    assert actual_grad[1, 1, 1] == 0 and actual_grad[1, 2, 2] == 0
 +
 +
 +def test_sanitization_preserves_gradients_for_trainable_inputs():
@@ -294,6 +304,32 @@ index 8c6706c..0ab7b96 100644
 +    sanitized, _ = trainer._sanitize_sequence_tensor(features, "hidden_states", 100.0)
 +    (actual_grad,) = torch.autograd.grad(sanitized.sum(), features)
 +    torch.testing.assert_close(actual_grad, expected_grad, atol=0, rtol=0)
++
++
++@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
++def test_sanitization_preserves_nan_bit_patterns(dtype):
++    trainer, _ = _trainer()
++    trainer.rank = 0
++    bits = {
++        torch.bfloat16: (
++            torch.tensor(0x7FC1, dtype=torch.uint16).item(),
++            torch.tensor(0xFFC1, dtype=torch.uint16).item(),
++        ),
++        torch.float16: (
++            torch.tensor(0x7E01, dtype=torch.uint16).item(),
++            torch.tensor(0xFE01, dtype=torch.uint16).item(),
++        ),
++    }[dtype]
++    raw = torch.tensor(bits, dtype=torch.uint16).view(dtype).reshape(1, 1, 2)
++    features = raw.clone()
++    original = features.view(torch.uint16).clone()
++
++    _, bad_rows = trainer._sanitize_sequence_tensor(
++        features, "hidden_states", None
++    )
++
++    assert bad_rows.tolist() == [[True]]
++    torch.testing.assert_close(features.view(torch.uint16), original, atol=0, rtol=0)
 +
 +
  def _metrics_function():

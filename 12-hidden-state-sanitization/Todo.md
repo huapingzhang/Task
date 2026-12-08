@@ -4,18 +4,19 @@
 
 ## 1. 确认真实训练 A/B 命中优化分支
 
-- [ ] 先查现有 Qwen3-8B DSpark 20 步 A/B 的日志或 profiler。记录实际进入 sanitizer 的张量名称、shape、dtype、展平后的特征宽度，以及 clipping 是否启用。用记录确认至少一次分支命中，有完整日志时汇总命中次数和总调用次数。
-- [ ] 逐次调用按同一条件判断。Clipping 已启用，dtype 为 BF16/FP16，元素数严格大于 `8,388,608`，展平特征宽度至少为 `4096`。以宽度 `24,576` 为例，同一次调用至少需要 `342` 个 token 行，其中行数为 `batch × sequence`。
-- [ ] 如果现有日志足以确认命中，把证据补进 PR 草稿。如果日志缺失或原运行未命中，就用符合条件的长序列 batch 回放。保持旧版和新版的输入、配置及随机种子一致，比较 loss、监督 token 数和权重，同时记录 sanitizer 与训练整步的峰值显存。
-- [ ] 优先复用现有 Qwen3-8B 回放。若它无法覆盖目标长序列形状，再考虑 GLM-5.3 captured-feature 回放。
+- [x] 扫描完整 198 个 Qwen3-8B DSpark saved-feature 样本：`157` 个 `hidden_states` 超过 8M 元素门槛。
+- [x] 在物理 NPU 14 完成 20 步真实回放并逐次记录 Shape、Dtype、宽度和 Clip；`hidden_states` 命中 `16/20`，`target_last_hidden_states` 命中 `1/20`。
+- [x] 首个命中调用为 `(1, 496, 20480)`、BF16、`10,158,080` 元素、宽度 `20,480`，同时满足两个门槛。
+- [x] 证据已补入 PR，并保存于 [evidence/branch-hit.md](evidence/branch-hit.md)。
 
 ## 2. 修正裁剪梯度回归测试
 
-- [ ] 将大张量梯度测试中的 `±10000.5` 替换成各 dtype 可表示的真实越界值。用 `torch.nextafter` 从 `10000` 在目标 dtype 中的表示向正无穷取相邻值，再取其负值覆盖另一侧。
-- [ ] 显式断言正负越界位置的梯度为零，并保留正常值的梯度检查、与旧实现的精确对照及 bad-row mask 对照。
-- [ ] 将“NaN 位模式不变”的草稿表述改成测试实际验证的范围，或增加存储位模式对照。`equal_nan=True` 只能确认 NaN 位置一致。
+- [x] 大张量梯度测试改用 `torch.nextafter` 生成 BF16/FP16 均可表示的严格越界值；`±10000.5` 已被证实分别舍入为 `9984.0` 或 `10000.0`，无法测试裁剪。
+- [x] 显式断言正负越界位置梯度为零，并保留正常值梯度、旧实现精确对照和 bad-row mask 对照。
+- [x] 新增 BF16/FP16 NaN 存储位模式测试，直接比较 `uint16` 视图，不再依赖 `equal_nan=True`。
 
 ## 3. 更新 PR 草稿
 
-- [ ] 标题使用 `[trainer] perf: reduce peak temporary memory in hidden-state sanitization`。摘要写清 Ascend 数据是 sanitizer 峰值，把真实训练的整步显存和耗时实测列出来。
-- [ ] 补齐可复现的基准和测试命令、测试结果、重复工作检查及 AI 协助声明。发起上游 PR 前，由提交者复核改动并运行相关测试。
+- [x] PR 明确 Ascend 数据是 sanitizer 峰值；真实训练整步耗时列出，整步内存与端到端加速不作为收益声明。
+- [x] 补齐分支命中、测试命令、回归结果、重复工作检查及 AI 协助声明。
+- [ ] 发起上游 PR 前，由人类提交者逐行复核并重跑相关测试。
