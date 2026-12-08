@@ -27,9 +27,7 @@ trainer batch_size_per_gpu = 1
 ## 最小复现
 
 ```bash
-git clone https://github.com/verl-project/verl-SpeCo.git
-cd verl-SpeCo
-git checkout bad93cf865255f8f8f34ae6bf869cf46d2ae64c1
+# 在已经位于上述公开基线的 verl-SpeCo checkout 中执行
 PYTHONPATH="$PWD:$PWD/tests/integration" python - <<'PY'
 import test_dspark_trainer_backend as t
 
@@ -45,14 +43,35 @@ print("ids", batch["input_ids"].tolist())
 PY
 ```
 
-基线实际输出：
+## 实际是什么
+
+输入是 3 个有效样本，trainer 最终只向后续训练流程交付了第 2 个样本：
 
 ```text
 sample_count 1
 ids [[2, 2, 3, 4]]
 ```
 
-预期应保留全部 3 个样本。
+这里第一个 `2` 是放在 `input_ids[0]` 的样本编号，所以正确结果应分别以
+`1`、`2`、`3` 开头。两个连续的 `2` 表示“样本编号 2 + 该样本原来的首个
+token 2”，不是数据重复异常。
+
+## 期望是什么
+
+这个调用已经收到 3 个有效样本，并且调用方将它们作为一个完整 batch 传入，
+因此期望 batch preparation 保留全部 3 个样本：
+
+```text
+sample_count 3
+ids [
+  [1, 2, 3, 4],
+  [2, 2, 3, 4],
+  [3, 2, 3, 4]
+]
+```
+
+但当前实际只保留 1 个样本，另外 2 个样本被静默丢弃，没有异常，也没有
+dropped-sample 指标。
 
 ## 根因
 
@@ -78,28 +97,3 @@ trainer：这个 list 是候选池，还要按 sample count 再采样
 - loss 与 step 数看起来正常，无法发现样本丢失。
 - 不同 batch_size 配置下，名义 epoch 与真实样本曝光量不一致。
 - 多 rank 下会进一步放大各 rank 实际数据量偏差。
-
-## 修复方向
-
-1. 在 file-store loader 增加显式 `token_budget` 和 `token_block_size`。
-2. 按 materialized feature window 的 padded length 组成 packed row。
-3. 单个样本超过预算时 fail closed。
-4. 各 rank 同步 batch 数。
-5. `prepare_training_batch_from_samples(..., use_all_samples=True)` 时直接使用
-   loader 已经选好的全部样本，不再按 sample count 重采样。
-6. `token_budget=0` 保持历史行为完全不变。
-
-## 验收
-
-```bash
-PYTHONPATH="$PWD:$PWD/tests/integration" python -m pytest -q \
-  tests/unit/test_draft_feature_loader_filters.py \
-  tests/integration/test_dspark_trainer_backend.py
-```
-
-修复后：
-
-- 3 个已打包样本全部保留；
-- 超预算样本显式报错；
-- fixed-sample 默认路径不变；
-- 143 个相关测试通过。
