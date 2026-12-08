@@ -1,0 +1,230 @@
+From 87e89097a6d438f207871fff42d3b6477939f090 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Fri, 4 Dec 2026 11:43:39 +0000
+Subject: [PATCH] perf(dspark): reuse concatenated context features
+
+Pass the DSpark training batch tensor directly to the shared context projector and retain the existing per-layer list path.
+
+Cover Tensor/list output and gradient equivalence, shape failures, the regular DSpark launch path, and DSV4-DSpark inheritance.
+
+Assisted-by: Codex
+---
+ .../test_dspark_trainer_backend.py            | 104 ++++++++++++++++++
+ .../test_dsv4_dspark_trainer_backend.py       |  12 ++
+ verl_speco/backends/dspark_trainer_backend.py |   8 +-
+ verl_speco/models/dflash/modeling_dflash.py   |  26 +++--
+ 4 files changed, 137 insertions(+), 13 deletions(-)
+
+diff --git a/tests/integration/test_dspark_trainer_backend.py b/tests/integration/test_dspark_trainer_backend.py
+index 1686b27..266e2b7 100644
+--- a/tests/integration/test_dspark_trainer_backend.py
++++ b/tests/integration/test_dspark_trainer_backend.py
+@@ -285,6 +285,110 @@ def test_dspark_rejects_unknown_distribution_loss_implementation():
+         _small_dspark_training_model(distribution_loss_impl="unknown")
+ 
+ 
++@pytest.mark.parametrize(
++    ("input_dtype", "weight_dtype"),
++    [
++        (torch.bfloat16, torch.bfloat16),
++        (torch.bfloat16, torch.float32),
++        (torch.float16, torch.float32),
++        (torch.float32, torch.float32),
++    ],
++)
++def test_dspark_context_feature_tensor_matches_layer_list(input_dtype, weight_dtype):
++    torch.manual_seed(17)
++    model = DSparkDraftModel(
++        DSparkConfig(
++            hidden_size=8,
++            intermediate_size=16,
++            num_hidden_layers=1,
++            num_attention_heads=2,
++            num_key_value_heads=1,
++            vocab_size=32,
++            num_target_layers=4,
++            num_context_layers=2,
++            target_hidden_size=8,
++            target_num_hidden_layers=4,
++            target_layer_ids=[1, 3],
++            mask_token_id=31,
++            markov_rank=4,
++        )
++    ).to(dtype=weight_dtype)
++    concatenated = torch.randn(2, 5, 16, dtype=input_dtype, requires_grad=True)
++    tensor_input = concatenated.detach().clone().requires_grad_()
++    list_input = [
++        layer.detach().clone().requires_grad_()
++        for layer in concatenated.split(8, dim=-1)
++    ]
++
++    list_output = model.extract_context_feature(list_input)
++    tensor_output = model.extract_context_feature(tensor_input)
++    torch.testing.assert_close(tensor_output, list_output, atol=0, rtol=0)
++
++    list_output.square().sum().backward()
++    list_grads = [layer.grad for layer in list_input]
++    model.zero_grad(set_to_none=True)
++    tensor_output.square().sum().backward()
++    torch.testing.assert_close(
++        tensor_input.grad, torch.cat(list_grads, dim=-1), atol=0, rtol=0
++    )
++    assert model.fc.weight.grad is not None
++    assert model.hidden_norm.weight.grad is not None
++
++
++def test_dspark_context_feature_accepts_noncontiguous_tensor():
++    model = _small_dspark_training_model().draft_model
++    storage = torch.randn(2, 16, 5)
++    noncontiguous = storage.transpose(1, 2)
++    reference = list(noncontiguous.contiguous().split(8, dim=-1))
++
++    actual = model.extract_context_feature(noncontiguous)
++    expected = model.extract_context_feature(reference)
++
++    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
++
++
++@pytest.mark.parametrize(
++    "value,match",
++    [
++        (torch.randn(5, 16), r"\[batch, context_tokens, 16\]"),
++        (torch.randn(1, 5, 8), r"\[batch, context_tokens, 16\]"),
++        (torch.randn(1, 5, 16, 1), r"\[batch, context_tokens, 16\]"),
++    ],
++)
++def test_dspark_context_feature_rejects_invalid_tensor_shape(value, match):
++    model = _small_dspark_training_model().draft_model
++
++    with pytest.raises(ValueError, match=match):
++        model.extract_context_feature(value)
++
++
++def test_dspark_compute_loss_passes_concatenated_tensor(monkeypatch):
++    model = _small_dspark_training_model(block_size=2, l1_loss_alpha=0.0)
++    backend = _label_packing_trainer().backend
++    batch = {
++        "input_ids": torch.tensor([[1, 2, 3, 4, 5]]),
++        "hidden_states": torch.randn(1, 5, 16),
++        "loss_mask": torch.ones(1, 5),
++    }
++    captured = []
++    original_forward = DSparkTrainingModel.forward
++
++    def capture_forward(self, *args, **kwargs):
++        captured.append(kwargs["hidden_states_list"])
++        return original_forward(self, *args, **kwargs)
++
++    monkeypatch.setattr(DSparkTrainingModel, "forward", capture_forward)
++    backend.target_lm_head = SimpleNamespace(
++        fc=SimpleNamespace(weight=torch.randn(32, 8))
++    )
++
++    backend.compute_loss(model, batch, 0)
++
++    assert len(captured) == 1
++    assert isinstance(captured[0], torch.Tensor)
++    assert captured[0] is batch["hidden_states"]
++
++
+ def test_dspark_forced_fused_loss_fails_closed_on_cpu():
+     model = _small_dspark_training_model(distribution_loss_impl="fused")
+ 
+diff --git a/tests/integration/test_dsv4_dspark_trainer_backend.py b/tests/integration/test_dsv4_dspark_trainer_backend.py
+index 320d3ad..0177b1b 100644
+--- a/tests/integration/test_dsv4_dspark_trainer_backend.py
++++ b/tests/integration/test_dsv4_dspark_trainer_backend.py
+@@ -335,6 +335,18 @@ def test_dsv4_training_forward_backward_cpu():
+     assert finite and all(finite)
+ 
+ 
++def test_dsv4_context_feature_tensor_matches_layer_list():
++    torch.manual_seed(23)
++    model = DSV4DSparkDraftModel(_tiny_dsv4_config())
++    concatenated = torch.randn(1, 6, 128)
++    list_input = list(concatenated.split(64, dim=-1))
++
++    list_output = model.extract_context_feature(list_input)
++    tensor_output = model.extract_context_feature(concatenated)
++
++    torch.testing.assert_close(tensor_output, list_output, atol=0, rtol=0)
++
++
+ def test_dsv4_markov_head_biases_logits():
+     model = DSV4DSparkDraftModel(_tiny_dsv4_config())
+     base_logits = torch.zeros(1, 1, 4, 128)
+diff --git a/verl_speco/backends/dspark_trainer_backend.py b/verl_speco/backends/dspark_trainer_backend.py
+index 73a7bbb..003758b 100644
+--- a/verl_speco/backends/dspark_trainer_backend.py
++++ b/verl_speco/backends/dspark_trainer_backend.py
+@@ -865,7 +865,7 @@ class DSparkTrainingModel(DFlashTrainingModel):
+     def forward(
+         self,
+         input_ids: torch.Tensor,
+-        hidden_states_list: list[torch.Tensor],
++        hidden_states_list: torch.Tensor | list[torch.Tensor],
+         loss_mask: torch.Tensor,
+         lm_head_weight: torch.Tensor,
+         target_last_hidden_states: Optional[torch.Tensor] = None,
+@@ -2309,11 +2309,7 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
+         if self.target_lm_head is None:
+             raise ValueError("DSpark target_lm_head is not initialized")
+ 
+-        draft_model = model.module if hasattr(model, "module") else model
+         hidden_states = batch["hidden_states"]
+-        num_context_layers = draft_model.draft_model.num_context_layers
+-        per_layer_dim = hidden_states.shape[-1] // num_context_layers
+-        hidden_states_list = list(hidden_states.split(per_layer_dim, dim=-1))
+ 
+         target_norm_kwargs = {}
+         if batch.get("last_hidden_state_norm") not in {
+@@ -2380,7 +2376,7 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
+                 anchor_kwargs[key] = batch[key]
+         loss, accuracy, loss_pp, acc_pp, count_pp, diagnostics = model(
+             input_ids=batch["input_ids"],
+-            hidden_states_list=hidden_states_list,
++            hidden_states_list=hidden_states,
+             loss_mask=batch["loss_mask"],
+             lm_head_weight=self.target_lm_head.fc.weight,
+             target_last_hidden_states=batch.get("target_last_hidden_states"),
+diff --git a/verl_speco/models/dflash/modeling_dflash.py b/verl_speco/models/dflash/modeling_dflash.py
+index c3bf10f..3f52e29 100644
+--- a/verl_speco/models/dflash/modeling_dflash.py
++++ b/verl_speco/models/dflash/modeling_dflash.py
+@@ -354,14 +354,26 @@ class DFlashDraftModel(PreTrainedModel):
+         self.norm = DFlashRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+ 
+     def extract_context_feature(
+-        self, all_hidden_states: list[torch.Tensor]
++        self, all_hidden_states: torch.Tensor | list[torch.Tensor]
+     ) -> torch.Tensor:
+-        if len(all_hidden_states) != self.num_context_layers:
+-            raise ValueError(
+-                f"DFlash expected {self.num_context_layers} hidden-state tensors, got {len(all_hidden_states)}"
+-            )
+-        concatenated = torch.cat(all_hidden_states, dim=-1).to(self.fc.weight.dtype)
+-        return self.hidden_norm(self.fc(concatenated))
++        if isinstance(all_hidden_states, torch.Tensor):
++            if (
++                all_hidden_states.ndim != 3
++                or all_hidden_states.shape[-1] != self.fc.in_features
++            ):
++                raise ValueError(
++                    "Expected concatenated auxiliary hidden states with shape "
++                    f"[batch, context_tokens, {self.fc.in_features}], "
++                    f"got {tuple(all_hidden_states.shape)}"
++                )
++            features = all_hidden_states.contiguous()
++        else:
++            if len(all_hidden_states) != self.num_context_layers:
++                raise ValueError(
++                    f"DFlash expected {self.num_context_layers} hidden-state tensors, got {len(all_hidden_states)}"
++                )
++            features = torch.cat(all_hidden_states, dim=-1)
++        return self.hidden_norm(self.fc(features.to(self.fc.weight.dtype)))
+ 
+     def forward(
+         self,
+-- 
+2.34.1
+

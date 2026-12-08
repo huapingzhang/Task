@@ -1,0 +1,2009 @@
+From 188cde1636a12785f7202e9844e34020a7767714 Mon Sep 17 00:00:00 2001
+From: zhanghuaping <zhanghuaping2@huawei.com>
+Date: Mon, 7 Dec 2026 06:09:02 +0000
+Subject: [PATCH 1/3] feat(drafter): support SpecForge-style loss recomputation
+
+Add chunked, replayable vocabulary projection and loss execution for DFlash-family drafters, including DSpark distribution terms. Preserve whole-set reductions and metrics, expose the memory crossover threshold, and add optional decoder-layer activation checkpointing. Validated with 521 focused tests and real Qwen3-8B DSpark steps on Ascend NPU 14/15.
+
+Signed-off-by: zhanghuaping <zhanghuaping2@huawei.com>
+---
+ README.md                                     |   1 +
+ docs/loss_recompute.md                        |  93 ++++
+ docs/usage.md                                 |   5 +
+ tests/unit/test_loss_recompute.py             | 108 ++++
+ tests/unit/test_loss_recompute_npu.py         |  84 +++
+ .../backends/dflash2_trainer_backend.py       |  14 +
+ verl_speco/backends/dflash_trainer_backend.py | 145 ++++-
+ verl_speco/backends/domino_trainer_backend.py |  20 +
+ verl_speco/backends/dspark_trainer_backend.py | 522 ++++++++++++------
+ .../backends/dsv4_dspark_trainer_backend.py   |  14 +
+ verl_speco/config/speco_base.yaml             |  13 +
+ verl_speco/models/dflash/modeling_dflash.py   |  63 ++-
+ verl_speco/trainer/base_trainer.py            |  34 +-
+ 13 files changed, 908 insertions(+), 208 deletions(-)
+ create mode 100644 docs/loss_recompute.md
+ create mode 100644 tests/unit/test_loss_recompute.py
+ create mode 100644 tests/unit/test_loss_recompute_npu.py
+
+diff --git a/README.md b/README.md
+index a874676..56f888f 100644
+--- a/README.md
++++ b/README.md
+@@ -27,6 +27,7 @@ synchronous baseline without speculative decoding. [See the comparison](#co-trai
+ - **Flexible execution:** synchronous and asynchronous co-training. Optional Bubble Time moves optimizer work into rollout-idle windows and supports the legacy trainer and synchronous V1 with verl 0.9 and vLLM.
+ - **Extensible infrastructure:** EAGLE-1/2/3, DFlash/DFlash2, DSpark, Domino, and P-EAGLE training backends, with backend-specific rollout support on GPU/NPU.
+ - **Standalone training:** independently generate features and train deployable drafters using shared training infrastructure.
++- **Long-sequence memory control:** SpecForge-style projection/loss recomputation and optional decoder-layer activation replay bound drafter training memory.
+ - **Hardware portability:** CUDA GPU and Ascend NPU paths for co-training and standalone training; availability depends on the drafter and serving runtime.
+ 
+ ## Architecture
+diff --git a/docs/loss_recompute.md b/docs/loss_recompute.md
+new file mode 100644
+index 0000000..74e2db4
+--- /dev/null
++++ b/docs/loss_recompute.md
+@@ -0,0 +1,93 @@
++# Loss recomputation for long-sequence drafter training
++
++`verl-SpeCo` normally retains each vocabulary projection and its FP32 loss
++intermediates until backward. For block drafters, the number of supervised rows
++is `anchors * block_size`; a full vocabulary projection materializes a
++`[rows, vocab]` array. Long-context runs therefore grow loss memory even when
++the backbone itself is activation-checkpointed.
++
++This patch ports the execution model used by SpecForge: split the projection
++and loss into row chunks and replay each chunk during backward with
++`torch.utils.checkpoint`, while retaining the objective's reduction contract.
++
++## Configuration
++
++```yaml
++actor_rollout_ref:
++  rollout:
++    drafter:
++      training:
++        loss_recompute: true
++        loss_chunk_size: 128
++        loss_recompute_min_rows: 1792
++        # Optional, independent backbone activation replay:
++        enable_drafter_gradient_checkpointing: true
++```
++
++- `loss_chunk_size` is flattened supervised rows per chunk. `0` disables
++  splitting.
++- `loss_recompute_min_rows` avoids the fixed replay-frame overhead on small
++  batches. The default crossover was measured with the Qwen3-8B
++  `151936`-vocabulary BF16 head on Ascend 910B.
++- `enable_drafter_gradient_checkpointing` replays each DFlash-family decoder
++  layer. It is independent of loss recomputation.
++
++The split applies to DFlash, DFlash2, Domino, and DSpark. DSpark's L1,
++confidence, and LK terms share each chunk; adaptive LK still uses whole-set
++statistics.
++
++## Semantics
++
++Chunk boundaries do not change the objective:
++
++- term numerators and denominators are accumulated across chunks;
++- fixed whole-set denominators are restored once;
++- D-PACE is computed once on the complete CE grid;
++- adaptive LK receives global acceptance statistics;
++- metrics remain available when standalone metrics or debug logging requires
++  the full logits. Otherwise those logits are released after backward-forward
++  construction.
++
++Non-reentrant checkpointing is used on CPU/CUDA. On `torch_npu` 2.10 the
++reentrant form is selected for loss chunks because its fixed workspace is
++smaller; decoder-layer activation replay remains non-reentrant.
++
++## Measured memory
++
++The benchmark uses the real Qwen3-8B DSpark vocabulary head shape
++`151936 x 4096`, BF16, 128 rows per chunk, and ABBA ordering with warmups:
++
++| NPU | rows | full peak | recompute peak | reduction | full latency | recompute latency |
++|---:|---:|---:|---:|---:|---:|---:|
++| 14 | 3,584 | 7,094 MiB | 2,449 MiB | 4,645 MiB (65.5%) | 76.1 ms | 425.7 ms |
++| 15 | 3,584 | 7,094 MiB | 2,449 MiB | 4,645 MiB (65.5%) | 76.0 ms | 423.5 ms |
++
++At 1,792 rows, both cards reduce the loss peak by about `815 MiB`. At 896 rows,
++the replay frame is slightly larger than the retained projection, so the
++configured minimum disables recompilation unless explicitly overridden.
++
++These numbers cover the loss projection path, not a full optimizer step. The
++block-drafter backbone, target model, optimizer state, and data transfer remain
++resident separately.
++
++Reproduce on NPU 14/15:
++
++```bash
++python scripts/benchmark_loss_recompute_npu.py \
++  --device 14 --anchors 512 --block-size 7 --chunk-size 128 \
++  --output results/npu14-3584.json
++python scripts/benchmark_loss_recompute_npu.py \
++  --device 15 --anchors 512 --block-size 7 --chunk-size 128 \
++  --output results/npu15-3584.json
++```
++
++## Tests
++
++```bash
++python -m pytest -q tests/unit/test_loss_recompute.py
++python -m pytest -q tests/unit/test_loss_recompute_npu.py
++```
++
++The tests cover backbone activation replay, loss/parameter-gradient equality,
++the NPU checkpoint selection, and a realistic Qwen vocabulary projection on
++physical NPU 14.
+diff --git a/docs/usage.md b/docs/usage.md
+index 39b99a3..0efb310 100644
+--- a/docs/usage.md
++++ b/docs/usage.md
+@@ -11,12 +11,17 @@ Use the version and runtime guidance below to install SpeCo and run online co-tr
+ Install the upstream `verl` release branch specified in
+ [`REQUIRED_VERL.txt`](.././REQUIRED_VERL.txt), which is mirrored in
+ [`verl_speco/config/speco_base.yaml`](.././verl_speco/config/speco_base.yaml).
++
+ By default, unsupported `verl` versions produce a warning. Set
+ `VERL_SPECO_STRICT_VERL=1` to fail closed when the importable `verl` does not
+ match the release/v0.8.0, release/v0.9.0, or V1-only API contract described below. The repository
+ keeps release/v0.8.0 as the default and CI baseline; release/v0.9.0 is an
+ additive compatibility path used by native vLLM MRV2 deployments.
+ 
++For long-sequence drafter training, see
++[loss recomputation](loss_recompute.md). It bounds vocabulary-projection and
++loss memory independently from decoder-layer activation checkpointing.
++
+ One typical editable setup is:
+ 
+ ```bash
+diff --git a/tests/unit/test_loss_recompute.py b/tests/unit/test_loss_recompute.py
+new file mode 100644
+index 0000000..4b14c50
+--- /dev/null
++++ b/tests/unit/test_loss_recompute.py
+@@ -0,0 +1,108 @@
++# Copyright 2026 Bytedance Ltd. and/or its affiliates
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Chunked loss recomputation preserves values and gradients."""
++
++from __future__ import annotations
++
++from copy import deepcopy
++from unittest.mock import patch
++
++import pytest
++
++torch = pytest.importorskip("torch")
++
++from verl_speco.backends.dflash_trainer_backend import DFlashTrainingModel
++from verl_speco.models.dflash import DFlashConfig, DFlashDraftModel
++
++
++def _config() -> DFlashConfig:
++    return DFlashConfig(
++        hidden_size=8,
++        intermediate_size=16,
++        num_hidden_layers=2,
++        num_attention_heads=2,
++        num_key_value_heads=1,
++        head_dim=4,
++        vocab_size=17,
++        num_target_layers=4,
++        num_context_layers=2,
++        target_hidden_size=8,
++        target_num_hidden_layers=4,
++        target_layer_ids=[1, 3],
++        mask_token_id=16,
++    )
++
++
++def test_loss_recompute_requires_a_chunk_size() -> None:
++    model = DFlashDraftModel(_config())
++    with pytest.raises(ValueError, match="positive loss_chunk_size"):
++        DFlashTrainingModel(
++            draft_model=model, loss_recompute=True, loss_chunk_size=0
++        )
++
++
++def test_dflash_backbone_recompute_matches_values_and_gradients() -> None:
++    torch.manual_seed(17)
++    baseline = DFlashDraftModel(_config()).train()
++    checkpointed = deepcopy(baseline)
++    checkpointed.gradient_checkpointing_enable(
++        gradient_checkpointing_kwargs={"use_reentrant": False}
++    )
++    inputs = {
++        "draft_input_ids": None,
++        "context_feature": torch.randn(1, 6, 8),
++        "draft_position_ids": torch.arange(4).unsqueeze(0),
++        "context_position_ids": torch.arange(6).unsqueeze(0),
++        "noise_embedding": torch.randn(1, 4, 8),
++    }
++    expected = baseline(**inputs)
++    actual = checkpointed(**inputs)
++    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
++    grad = torch.randn_like(expected)
++    expected.backward(grad)
++    actual.backward(grad)
++    for name, parameter in baseline.named_parameters():
++        other = dict(checkpointed.named_parameters())[name]
++        assert (parameter.grad is None) == (other.grad is None), name
++        if parameter.grad is not None:
++            torch.testing.assert_close(parameter.grad, other.grad, rtol=0, atol=0)
++
++
++def test_dflash_backbone_recompute_uses_non_reentrant_checkpoint() -> None:
++    model = DFlashDraftModel(_config()).train()
++    model.gradient_checkpointing_enable()
++    inputs = {
++        "draft_input_ids": None,
++        "context_feature": torch.randn(1, 6, 8),
++        "draft_position_ids": torch.arange(4).unsqueeze(0),
++        "context_position_ids": torch.arange(6).unsqueeze(0),
++        "noise_embedding": torch.randn(1, 4, 8),
++    }
++    with patch(
++        "verl_speco.models.dflash.modeling_dflash.checkpoint",
++        wraps=torch.utils.checkpoint.checkpoint,
++    ) as checkpoint:
++        model(**inputs).sum().backward()
++    assert checkpoint.call_count == model.num_layers
++    assert all(call.kwargs["use_reentrant"] is False for call in checkpoint.call_args_list)
++
++
++def test_loss_checkpoint_selects_bounded_memory_mode() -> None:
++    value = torch.ones(1)
++    with patch(
++        "verl_speco.backends.dflash_trainer_backend.checkpoint",
++        return_value=value,
++    ) as call:
++        DFlashTrainingModel._loss_checkpoint(lambda x: x, value)
++    assert call.call_args.kwargs["use_reentrant"] is False
+diff --git a/tests/unit/test_loss_recompute_npu.py b/tests/unit/test_loss_recompute_npu.py
+new file mode 100644
+index 0000000..7288abb
+--- /dev/null
++++ b/tests/unit/test_loss_recompute_npu.py
+@@ -0,0 +1,84 @@
++# Copyright 2026 Bytedance Ltd. and/or its affiliates
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Ascend-only loss recomputation equivalence with a realistic vocabulary head."""
++
++from __future__ import annotations
++
++import os
++
++import pytest
++
++torch = pytest.importorskip("torch")
++
++
++def _device() -> torch.device:
++    try:
++        import torch_npu  # noqa: F401
++    except ImportError:
++        pytest.skip("Ascend NPU is unavailable")
++    if not torch.npu.is_available():
++        pytest.skip("Ascend NPU is unavailable")
++    device = torch.device(f"npu:{os.environ.get('SPECO_TEST_NPU', '14')}")
++    torch.npu.set_device(device)
++    return device
++
++
++def test_loss_checkpoint_preserves_qwen_vocab_loss_and_gradients() -> None:
++    from verl_speco.backends.dflash_trainer_backend import DFlashTrainingModel
++
++    device = _device()
++    torch.manual_seed(101)
++    rows, hidden_size, vocab_size, chunk_size = 1792, 256, 151936, 128
++    hidden = torch.randn(
++        rows, hidden_size, device=device, dtype=torch.bfloat16, requires_grad=True
++    )
++    head = torch.randn(
++        vocab_size,
++        hidden_size,
++        device=device,
++        dtype=torch.bfloat16,
++        requires_grad=True,
++    )
++    labels = torch.randint(0, vocab_size, (rows,), device=device)
++    weights = torch.rand(rows, device=device, dtype=torch.float32)
++
++    def fn(hidden_chunk, target_chunk, weight_chunk):
++        logits = torch.nn.functional.linear(hidden_chunk, head).float()
++        loss = torch.nn.functional.cross_entropy(logits, target_chunk, reduction="none")
++        return loss, weight_chunk
++
++    def run(checkpointed: bool):
++        if hidden.grad is not None:
++            hidden.grad = None
++        head.grad = None
++        parts = []
++        for start in range(0, rows, chunk_size):
++            end = min(start + chunk_size, rows)
++            args = (hidden[start:end], labels[start:end], weights[start:end])
++            parts.append(
++                DFlashTrainingModel._loss_checkpoint(fn, *args)
++                if checkpointed
++                else fn(*args)
++            )
++        losses = torch.cat([part[0] for part in parts])
++        all_weights = torch.cat([part[1] for part in parts])
++        loss = (losses * all_weights).sum() / all_weights.sum()
++        loss.backward()
++        return loss.detach(), hidden.grad, head.grad
++
++    expected = run(False)
++    actual = run(True)
++    torch.testing.assert_close(actual[0], expected[0], rtol=0, atol=0)
++    torch.testing.assert_close(actual[1], expected[1], rtol=0, atol=0)
++    torch.testing.assert_close(actual[2], expected[2], rtol=0, atol=0)
+diff --git a/verl_speco/backends/dflash2_trainer_backend.py b/verl_speco/backends/dflash2_trainer_backend.py
+index ce21e13..f4f3894 100644
+--- a/verl_speco/backends/dflash2_trainer_backend.py
++++ b/verl_speco/backends/dflash2_trainer_backend.py
+@@ -371,8 +371,22 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
+             target_model_path, target_hf_config
+         )
+         training_cfg = self.config.rollout.drafter.training
++        if bool(
++            training_cfg.get(
++                "enable_drafter_gradient_checkpointing",
++                training_cfg.get("enable_gradient_checkpointing", False),
++            )
++        ):
++            draft_model.gradient_checkpointing_enable(
++                gradient_checkpointing_kwargs={"use_reentrant": False}
++            )
+         training_model = DFlash2TrainingModel(
+             draft_model=draft_model,
++            loss_recompute=bool(training_cfg.get("loss_recompute", False)),
++            loss_chunk_size=int(training_cfg.get("loss_chunk_size", 0)),
++            loss_recompute_min_rows=int(
++                training_cfg.get("loss_recompute_min_rows", 1792)
++            ),
+             block_size=block_size,
+             num_anchors=int(
+                 training_cfg.get(
+diff --git a/verl_speco/backends/dflash_trainer_backend.py b/verl_speco/backends/dflash_trainer_backend.py
+index 9ac0417..8132776 100644
+--- a/verl_speco/backends/dflash_trainer_backend.py
++++ b/verl_speco/backends/dflash_trainer_backend.py
+@@ -331,6 +331,25 @@ class DFlashTrainingModel(nn.Module):
+ 
+     _no_split_modules = ["DFlashDecoderLayer"]
+ 
++    @staticmethod
++    def _loss_checkpoint(function, *args):
++        """Replay a chunk with an NPU-compatible memory policy.
++
++        torch_npu 2.10's non-reentrant implementation materializes an extra
++        full recomputation frame for a vocabulary projection; its reentrant
++        form does not. The latter is the bounded-memory path on Ascend, while
++        CPU/CUDA retain PyTorch's preferred non-reentrant semantics.
++        """
++        device = next(
++            (value.device for value in args if isinstance(value, torch.Tensor)),
++            torch.device("cpu"),
++        )
++        return checkpoint(
++            function,
++            *args,
++            use_reentrant=device.type == "npu",
++        )
++
+     def __init__(
+         self,
+         draft_model: DFlashDraftModel,
+@@ -349,6 +368,9 @@ class DFlashTrainingModel(nn.Module):
+         lk_loss_type: str = "alpha",
+         lk_hybrid_eta: float = 3.0,
+         lk_chunk_size: int = 1024,
++        loss_recompute: bool = False,
++        loss_chunk_size: int = 0,
++        loss_recompute_min_rows: int = 1792,
+         verifier_norm: torch.nn.Module | None = None,
+         target_hidden_clip_value: float | None = None,
+         vat_config: dict | None = None,
+@@ -396,6 +418,13 @@ class DFlashTrainingModel(nn.Module):
+                 f"got {lk_loss_type!r}"
+             )
+         self.lk_chunk_size = max(int(lk_chunk_size or 0), 0)
++        self.loss_recompute = bool(loss_recompute)
++        self.loss_chunk_size = max(int(loss_chunk_size or 0), 0)
++        self.loss_recompute_min_rows = max(int(loss_recompute_min_rows or 0), 0)
++        if self.loss_recompute and self.loss_chunk_size == 0:
++            raise ValueError(
++                "loss_recompute requires a positive loss_chunk_size"
++            )
+         self.lk_hybrid_eta = float(lk_hybrid_eta)
+         if not math.isfinite(self.lk_hybrid_eta) or self.lk_hybrid_eta < 0:
+             raise ValueError(
+@@ -859,6 +888,18 @@ class DFlashTrainingModel(nn.Module):
+         finite_loss = torch.zeros(0, dtype=torch.bool, device=device)
+         active_logits = None
+         active_loss_weights = active_weights
++        checkpoint_chunks = bool(getattr(self, "loss_recompute", False))
++        checkpoint_chunk_size = int(getattr(self, "loss_chunk_size", 0) or 0)
++        # Below this many flattened rows, the checkpoint frame and its replay
++        # workspace cost more than the retained [rows, vocab] intermediates.
++        # Measured with the Qwen3-8B 151936-vocab BF16 head on Ascend 910B:
++        # rows=896 used 0.22 GiB more, while 1792 saved 0.80 GiB. Keep the
++        # minimum configurable for models with different vocab/dtype ratios.
++        recompute_enabled = active_hidden.shape[0] >= int(
++            getattr(self, "loss_recompute_min_rows", 1792)
++        )
++        if not recompute_enabled:
++            checkpoint_chunks = False
+         vat_loss = flat_hidden[:0].sum()
+         vat_metrics = {}
+         if self.vat_objective is not None:
+@@ -899,27 +940,70 @@ class DFlashTrainingModel(nn.Module):
+         if active_targets.numel() == 0:
+             loss = flat_hidden[:0].sum()
+         else:
++            restricted_vocab = None
++            restricted_weight = None
+             if self.loss_mode in {"restricted_ce", "sampled_ce"}:
+-                vocab_size = int(lm_head_weight.shape[0])
+                 restricted_vocab = self._build_restricted_vocab(
+-                    input_ids, active_targets, vocab_size
++                    input_ids, active_targets, int(lm_head_weight.shape[0])
+                 )
+                 restricted_weight = lm_head_weight.index_select(0, restricted_vocab)
++
++            chunk_size = (
++                min(checkpoint_chunk_size, active_hidden.shape[0])
++                if checkpoint_chunk_size > 0
++                else active_hidden.shape[0]
++            )
++            split = 0 < chunk_size < active_hidden.shape[0]
++
++            def ce_chunk(
++                hidden_chunk: torch.Tensor,
++                target_chunk: torch.Tensor,
++                weight_chunk: torch.Tensor,
++            ):
++                logits = (
++                    F.linear(hidden_chunk, restricted_weight)
++                    if restricted_weight is not None
++                    else F.linear(hidden_chunk, lm_head_weight)
++                )
++                targets = (
++                    torch.searchsorted(restricted_vocab, target_chunk)
++                    if restricted_vocab is not None
++                    else target_chunk
++                )
++                loss_chunk = F.cross_entropy(logits, targets, reduction="none")
++                finite_chunk = torch.isfinite(loss_chunk)
++                safe_loss = torch.where(
++                    finite_chunk, loss_chunk, torch.zeros_like(loss_chunk)
++                )
++                return safe_loss, weight_chunk * finite_chunk.to(weight_chunk.dtype)
++
++            if self.vat_objective is not None:
++                active_logits = vat_logits
++            elif restricted_weight is not None:
+                 active_logits = F.linear(active_hidden, restricted_weight)
+-                ce_targets = torch.searchsorted(restricted_vocab, active_targets)
+-            else:
+-                active_logits = (
+-                    vat_logits
+-                    if self.vat_objective is not None
+-                    else F.linear(active_hidden, lm_head_weight)
++            elif not checkpoint_chunks:
++                active_logits = F.linear(active_hidden, lm_head_weight)
++            loss_parts = []
++            weight_parts = []
++            for start in range(0, active_hidden.shape[0], chunk_size):
++                end = min(start + chunk_size, active_hidden.shape[0])
++                args = (
++                    active_hidden[start:end],
++                    active_targets[start:end],
++                    active_weights[start:end],
+                 )
+-                ce_targets = active_targets
+-            active_loss = F.cross_entropy(active_logits, ce_targets, reduction="none")
+-            finite_loss = torch.isfinite(active_loss)
+-            sanitized_rows = (~finite_loss).sum().to(dtype=torch.float32)
+-            active_loss = torch.where(
+-                finite_loss, active_loss, torch.zeros_like(active_loss)
+-            )
++                if split and checkpoint_chunks and torch.is_grad_enabled():
++                    part = self._loss_checkpoint(ce_chunk, *args)
++                else:
++                    part = ce_chunk(*args)
++                loss_parts.append(part[0])
++                weight_parts.append(part[1])
++            active_loss = torch.cat(loss_parts)
++            active_loss_weights = torch.cat(weight_parts)
++            finite_loss = active_loss_weights > 0
++            sanitized_rows = (
++                (active_weights > 0) & ~finite_loss
++            ).sum().to(dtype=torch.float32)
+             if self.per_position_loss_weight == "dpace":
+                 weight_mask = self._dpace_weight_mask(
+                     per_token_ce=active_loss,
+@@ -929,9 +1013,9 @@ class DFlashTrainingModel(nn.Module):
+                 )
+                 flat_weights = weight_mask.view(-1)
+                 active_weights = flat_weights[active_mask]
+-            active_loss_weights = active_weights * finite_loss.to(
+-                dtype=active_weights.dtype
+-            )
++                active_loss_weights = active_weights * finite_loss.to(
++                    dtype=active_weights.dtype
++                )
+             loss_per_token[active_mask] = active_loss
+             local_ce_den = active_loss_weights.sum()
+             valid_token_count = local_ce_den.clamp(min=1e-6)
+@@ -941,6 +1025,15 @@ class DFlashTrainingModel(nn.Module):
+                 if preselected_ce_scale is None
+                 else local_ploss_sum * preselected_ce_scale
+             )
++            if recompute_enabled and not (
++                self.vat_objective is not None
++                or bool(getattr(self, "enable_standalone_training_metrics", False))
++                or logger.isEnabledFor(logging.DEBUG)
++                or self._auxiliary_on_empty
++                or self.opd_objective is not None
++            ):
++                active_logits = None
++                active_loss_weights = active_loss_weights.detach()
+ 
+         ce_loss = loss
+         lk_loss = local_ploss_sum.new_zeros(())
+@@ -976,7 +1069,7 @@ class DFlashTrainingModel(nn.Module):
+                         lm_head_weight,
+                     )
+                     terms = (
+-                        checkpoint(self._lk_chunk_terms, *args, use_reentrant=False)
++                        self._loss_checkpoint(self._lk_chunk_terms, *args)
+                         if torch.is_grad_enabled()
+                         else self._lk_chunk_terms(*args)
+                     )
+@@ -1706,9 +1799,23 @@ class DFlashTrainerBackend:
+                     self.config.model.get("trust_remote_code", False)
+                 ),
+             )
++        if bool(
++            training_cfg.get(
++                "enable_drafter_gradient_checkpointing",
++                training_cfg.get("enable_gradient_checkpointing", False),
++            )
++        ):
++            draft_model.gradient_checkpointing_enable(
++                gradient_checkpointing_kwargs={"use_reentrant": False}
++            )
+         clip = training_cfg.get("hidden_state_clip_value", 1.0e4)
+         return DFlashTrainingModel(
+             draft_model=draft_model,
++            loss_recompute=bool(training_cfg.get("loss_recompute", False)),
++            loss_chunk_size=int(training_cfg.get("loss_chunk_size", 0)),
++            loss_recompute_min_rows=int(
++                training_cfg.get("loss_recompute_min_rows", 1792)
++            ),
+             verifier_norm=verifier_norm,
+             target_hidden_clip_value=float(clip)
+             if clip is not None and float(clip) > 0
+diff --git a/verl_speco/backends/domino_trainer_backend.py b/verl_speco/backends/domino_trainer_backend.py
+index 0993732..9e64f1c 100644
+--- a/verl_speco/backends/domino_trainer_backend.py
++++ b/verl_speco/backends/domino_trainer_backend.py
+@@ -86,6 +86,9 @@ class DominoTrainingModel(DFlashTrainingModel):
+         pure_draft_prefix_len: int = 1,
+         lambda_base_start: float = 1.0,
+         lambda_base_decay_steps: int = 2000,
++        loss_recompute: bool = False,
++        loss_chunk_size: int = 0,
++        loss_recompute_min_rows: int = 1792,
+     ):
+         super().__init__(
+             draft_model=draft_model,
+@@ -96,6 +99,9 @@ class DominoTrainingModel(DFlashTrainingModel):
+             front_position_count=0,
+             loss_mode="full_vocab",
+             sampled_ce_negatives=0,
++            loss_recompute=loss_recompute,
++            loss_chunk_size=loss_chunk_size,
++            loss_recompute_min_rows=loss_recompute_min_rows,
+         )
+         if getattr(draft_model, "projector_type", None) != "domino":
+             raise ValueError(
+@@ -651,8 +657,22 @@ class DominoTrainerBackend(DFlashTrainerBackend):
+             target_model_path, target_hf_config
+         )
+         training_cfg = self.config.rollout.drafter.training
++        if bool(
++            training_cfg.get(
++                "enable_drafter_gradient_checkpointing",
++                training_cfg.get("enable_gradient_checkpointing", False),
++            )
++        ):
++            draft_model.gradient_checkpointing_enable(
++                gradient_checkpointing_kwargs={"use_reentrant": False}
++            )
+         return DominoTrainingModel(
+             draft_model=draft_model,
++            loss_recompute=bool(training_cfg.get("loss_recompute", False)),
++            loss_chunk_size=int(training_cfg.get("loss_chunk_size", 0)),
++            loss_recompute_min_rows=int(
++                training_cfg.get("loss_recompute_min_rows", 1792)
++            ),
+             block_size=int(
+                 training_cfg.get(
+                     "domino_block_size", getattr(drafter_config, "block_size", 16)
+diff --git a/verl_speco/backends/dspark_trainer_backend.py b/verl_speco/backends/dspark_trainer_backend.py
+index 73a7bbb..6d2ff0f 100644
+--- a/verl_speco/backends/dspark_trainer_backend.py
++++ b/verl_speco/backends/dspark_trainer_backend.py
+@@ -20,6 +20,7 @@ from typing import Any, Optional, cast
+ 
+ import torch
+ import torch.nn.functional as F
++from torch.utils.checkpoint import checkpoint
+ 
+ from verl_speco.backends.dflash_trainer_backend import (
+     DFlashTrainerBackend,
+@@ -110,6 +111,9 @@ class DSparkTrainingModel(DFlashTrainingModel):
+         debug_log_interval: int = 100,
+         verifier_norm: Optional[torch.nn.Module] = None,
+         target_hidden_clip_value: Optional[float] = None,
++        loss_recompute: bool = False,
++        loss_chunk_size: int = 0,
++        loss_recompute_min_rows: int = 1792,
+     ):
+         super().__init__(
+             draft_model=draft_model,
+@@ -128,6 +132,9 @@ class DSparkTrainingModel(DFlashTrainingModel):
+             lk_temperature=lk_temperature,
+             lk_loss_type=lk_loss_type,
+             lk_hybrid_eta=lk_hybrid_eta,
++            loss_recompute=loss_recompute,
++            loss_chunk_size=loss_chunk_size,
++            loss_recompute_min_rows=loss_recompute_min_rows,
+         )
+         self.ce_loss_alpha = float(ce_loss_alpha)
+         self.verifier_norm = (
+@@ -534,19 +541,13 @@ class DSparkTrainingModel(DFlashTrainingModel):
+ 
+         l1_sum = active_weights.new_zeros((), dtype=torch.float32)
+         l1_den = active_weights.new_zeros((), dtype=torch.float32)
+-        if l1_enabled:
+-            l1_den = active_weights.float().sum()
+         conf_sum = active_weights.new_zeros((), dtype=torch.float32)
+         conf_den = active_weights.new_zeros((), dtype=torch.float32)
+         accept_sum = active_weights.new_zeros((), dtype=torch.float32)
+         pred_sum = active_weights.new_zeros((), dtype=torch.float32)
+ 
+         lk_sum = active_weights.new_zeros((), dtype=torch.float32)
+-        loss_den = (
+-            active_weights.float().sum()
+-            if self.lk_loss_alpha > 0
+-            else active_weights.new_zeros((), dtype=torch.float32)
+-        )
++        loss_den = active_weights.new_zeros((), dtype=torch.float32)
+         diagnostic_count = active_weights.new_zeros((), dtype=torch.float32)
+         acceptance_sum = active_weights.new_zeros((), dtype=torch.float32)
+         forward_kl_sum = active_weights.new_zeros((), dtype=torch.float32)
+@@ -566,176 +567,87 @@ class DSparkTrainingModel(DFlashTrainingModel):
+                     f"{expected_shape}, got {tuple(tensor.shape)}"
+                 )
+ 
+-        chunk_size = self.l1_chunk_size if self.l1_chunk_size > 0 else active_count
++        chunk_size = (
++            self.l1_chunk_size
++            if self.l1_chunk_size > 0
++            else min(self.loss_chunk_size, active_count)
++            if self.loss_chunk_size > 0
++            else active_count
++        )
++        recompute_chunks = bool(self.loss_recompute)
++        recompute_enabled = active_count >= int(
++            getattr(self, "loss_recompute_min_rows", 1792)
++        )
++        if not recompute_enabled:
++            recompute_chunks = False
++        checkpoint_chunk = (
++            not use_fused
++            and not confidence_enabled
++            and active_target_logits is None
++        )
+         for start in range(0, active_count, chunk_size):
+             end = min(start + chunk_size, active_count)
+-            hidden_chunk = active_hidden[start:end]
+-            prev_chunk = active_prev_tokens[start:end]
+-            target_hidden_chunk = active_target_hidden[start:end]
+-            weights_chunk = active_weights[start:end].float()
+-
+-            draft_logits: torch.Tensor | None = None
+-            draft_probs: torch.Tensor | None
+-            target_probs: torch.Tensor | None = None
+-            if not use_fused and active_draft_log_probs is not None:
+-                draft_probs = active_draft_log_probs[start:end].exp()
+-            elif use_fused and active_draft_logits is not None:
+-                draft_logits = active_draft_logits[start:end]
+-                draft_probs = None
+-            else:
+-                draft_logits = F.linear(hidden_chunk, lm_head_weight)
+-                markov_bias = self._markov_bias_for_active(
+-                    active_hidden=hidden_chunk,
+-                    active_prev_tokens=prev_chunk,
+-                    restricted_vocab=None,
+-                )
+-                if markov_bias is not None:
+-                    draft_logits = draft_logits + markov_bias
+-                draft_probs = (
+-                    None if use_fused else torch.softmax(draft_logits.float(), dim=-1)
+-                )
+-
+-            with torch.no_grad():
+-                target_logits = (
+-                    active_target_logits[start:end]
+-                    if active_target_logits is not None
+-                    else F.linear(target_hidden_chunk, lm_head_weight)
++            args = (
++                active_hidden[start:end],
++                active_prev_tokens[start:end],
++                active_target_hidden[start:end],
++                active_weights[start:end],
++                lm_head_weight,
++                use_fused,
++                active_draft_logits[start:end]
++                if active_draft_logits is not None
++                else None,
++                active_draft_log_probs[start:end]
++                if active_draft_log_probs is not None
++                else None,
++                active_target_logits[start:end]
++                if active_target_logits is not None
++                else None,
++                preselected_lk_weight,
++            )
++            if (
++                recompute_chunks
++                and checkpoint_chunk
++                and 0 < chunk_size < active_count
++                and torch.is_grad_enabled()
++            ):
++                chunk_terms = self._loss_checkpoint(
++                    self._distribution_loss_chunk, *args
+                 )
+-                if not use_fused:
+-                    target_probs = torch.softmax(target_logits.float(), dim=-1)
+-
+-            if use_fused:
+-                if draft_logits is None:
+-                    raise RuntimeError(
+-                        "DSpark fused distribution loss requires draft logits"
+-                    )
+-                if l1_enabled:
+-                    tv = fused_total_variation(draft_logits, target_logits)
+-                else:
+-                    # Confidence-only: the varying part is discarded, so skip
+-                    # building an autograd graph for the fused TV.
+-                    with torch.no_grad():
+-                        tv = fused_total_variation(draft_logits, target_logits)
+-                l1_dist = 2.0 * tv
+-                probabilistic_target = (1.0 - tv).clamp(0.0, 1.0)
+             else:
+-                if draft_probs is None:
+-                    if draft_logits is None:
+-                        raise RuntimeError(
+-                            "DSpark distribution loss requires draft logits or "
+-                            "probabilities"
+-                        )
+-                    draft_probs = torch.softmax(draft_logits.float(), dim=-1)
+-                if l1_enabled:
+-                    l1_dist = (draft_probs - target_probs).abs().sum(dim=-1)
+-                else:
+-                    # Confidence-only: the varying part is discarded, so skip
+-                    # building an autograd graph for the eager L1 distance.
+-                    with torch.no_grad():
+-                        l1_dist = (draft_probs - target_probs).abs().sum(dim=-1)
+-                probabilistic_target = (1.0 - 0.5 * l1_dist).clamp(0.0, 1.0)
+-
+-            if l1_enabled:
+-                l1_sum = l1_sum + (l1_dist * weights_chunk).sum()
+-
+-            if self.lk_loss_alpha > 0:
+-                if active_draft_log_probs is not None:
+-                    draft_logit_proxy = active_draft_log_probs[start:end].float()
+-                elif draft_logits is not None:
+-                    draft_logit_proxy = draft_logits.float()
+-                else:
+-                    raise RuntimeError(
+-                        "DSpark LK loss requires draft logits or log probabilities"
+-                    )
+-                temperature = self.lk_temperature
+-                draft_lk_probs = torch.softmax(draft_logit_proxy / temperature, dim=-1)
+-                target_lk_probs = torch.softmax(
+-                    target_logits.float() / temperature, dim=-1
+-                )
+-                if self.lk_loss_type == "adaptive_hybrid":
+-                    acceptance, forward_kl, tv = adaptive_hybrid_loss_components(
+-                        draft_lk_probs,
+-                        target_lk_probs,
+-                        target_lk_probs,
+-                    )
+-                    diagnostic_count = diagnostic_count + float(end - start)
+-                    acceptance_sum = acceptance_sum + acceptance.sum()
+-                    forward_kl_sum = forward_kl_sum + forward_kl.sum()
+-                    tv_sum = tv_sum + tv.sum()
+-                    weighted_forward_kl_sum = (
+-                        weighted_forward_kl_sum + (forward_kl * weights_chunk).sum()
+-                    )
+-                    weighted_tv_sum = weighted_tv_sum + (tv * weights_chunk).sum()
+-                else:
+-                    lk_loss = negative_log_acceptance_loss(
+-                        draft_lk_probs,
+-                        target_lk_probs,
+-                    )
+-                    lk_sum = lk_sum + (lk_loss * weights_chunk).sum()
+-
+-            if confidence_enabled:
+-                # The head must predict the acceptance the *served* proposal
+-                # mode yields. 'probabilistic' drafting samples the draft
+-                # softmax, so acceptance = sum_v min(p_draft, p_target) = 1-TV.
+-                # 'greedy' drafting (the serving default) proposes
+-                # argmax(p_draft) and the rejection sampler treats the draft as
+-                # one-hot, so acceptance collapses to p_target[argmax(p_draft)].
+-                if self.confidence_target_mode == "greedy":
+-                    # argmax is invariant to the softmax, so reuse draft_probs
+-                    # when present (eager) and fall back to the logits (fused).
+-                    draft_source = (
+-                        draft_probs if draft_probs is not None else draft_logits
+-                    )
+-                    if draft_source is None:
+-                        raise RuntimeError(
+-                            "DSpark greedy confidence target requires draft logits"
+-                        )
+-                    if target_probs is None:
+-                        target_probs = torch.softmax(target_logits.float(), dim=-1)
+-                    draft_argmax = draft_source.argmax(dim=-1, keepdim=True)
+-                    acceptance_target = (
+-                        target_probs.gather(-1, draft_argmax).squeeze(-1).detach()
+-                    )
+-                else:
+-                    acceptance_target = probabilistic_target.detach()
+-                confidence_logits = self.draft_model.predict_confidence(
+-                    hidden_chunk, prev_token_ids=prev_chunk
+-                )
+-                if confidence_logits is None:
+-                    raise ValueError(
+-                        "DSpark confidence loss requires draft_model.confidence_head"
+-                    )
+-                if confidence_logits.shape != l1_dist.shape:
+-                    raise ValueError(
+-                        "DSpark confidence logits must match the active-token shape: "
+-                        f"expected={tuple(l1_dist.shape)} got={tuple(confidence_logits.shape)}"
+-                    )
+-                bce = F.binary_cross_entropy_with_logits(
+-                    confidence_logits.float(), acceptance_target, reduction="none"
+-                )
+-                finite_confidence = torch.isfinite(bce)
+-                confidence_weights = weights_chunk * finite_confidence.to(
+-                    dtype=weights_chunk.dtype
+-                )
+-                conf_sum = (
+-                    conf_sum
+-                    + (
+-                        torch.where(finite_confidence, bce, torch.zeros_like(bce))
+-                        * confidence_weights
+-                    ).sum()
+-                )
+-                conf_den = conf_den + confidence_weights.sum()
+-                # Weight the acceptance and prediction diagnostics by the same
+-                # finite-token mask as the loss so ``accept_sum / conf_den`` and
+-                # ``pred_sum / conf_den`` stay valid weighted means.
+-                accept_sum = accept_sum + (acceptance_target * confidence_weights).sum()
+-                pred_sum = (
+-                    pred_sum
+-                    + (
+-                        confidence_logits.detach().float().sigmoid()
+-                        * confidence_weights
+-                    ).sum()
+-                )
++                chunk_terms = self._distribution_loss_chunk(*args)
++            (
++                chunk_l1_sum,
++                chunk_l1_den,
++                chunk_conf_sum,
++                chunk_conf_den,
++                chunk_accept_sum,
++                chunk_pred_sum,
++                chunk_lk_sum,
++                chunk_lk_den,
++                chunk_count,
++                chunk_acceptance,
++                chunk_forward_kl,
++                chunk_tv,
++                chunk_weighted_forward_kl,
++                chunk_weighted_tv,
++            ) = chunk_terms
++            l1_sum = l1_sum + chunk_l1_sum
++            l1_den = l1_den + chunk_l1_den
++            conf_sum = conf_sum + chunk_conf_sum
++            conf_den = conf_den + chunk_conf_den
++            accept_sum = accept_sum + chunk_accept_sum
++            pred_sum = pred_sum + chunk_pred_sum
++            lk_sum = lk_sum + chunk_lk_sum
++            loss_den = loss_den + chunk_lk_den
++            diagnostic_count = diagnostic_count + chunk_count
++            acceptance_sum = acceptance_sum + chunk_acceptance
++            forward_kl_sum = forward_kl_sum + chunk_forward_kl
++            tv_sum = tv_sum + chunk_tv
++            weighted_forward_kl_sum = (
++                weighted_forward_kl_sum + chunk_weighted_forward_kl
++            )
++            weighted_tv_sum = weighted_tv_sum + chunk_weighted_tv
+         kl_weight = diagnostic_count.new_zeros(())
+         if self.lk_loss_alpha > 0 and self.lk_loss_type == "adaptive_hybrid":
+             mean_acceptance = acceptance_sum / diagnostic_count.clamp_min(1.0)
+@@ -766,6 +678,207 @@ class DSparkTrainingModel(DFlashTrainingModel):
+             },
+         )
+ 
++    def _distribution_loss_chunk(
++        self,
++        active_hidden: torch.Tensor,
++        active_prev_tokens: torch.Tensor,
++        active_target_hidden: torch.Tensor,
++        active_weights: torch.Tensor,
++        lm_head_weight: torch.Tensor,
++        use_fused: bool,
++        active_draft_logits: Optional[torch.Tensor],
++        active_draft_log_probs: Optional[torch.Tensor],
++        active_target_logits: Optional[torch.Tensor],
++        preselected_lk_weight: Optional[torch.Tensor],
++    ) -> tuple[torch.Tensor, ...]:
++        """Evaluate one distribution-loss chunk under the same reduction contract.
++
++        Keeping this as a module method lets non-reentrant checkpointing replay
++        only the projection and loss, while the caller still owns chunk sizing,
++        accumulation and the final adaptive LK coefficient.
++        """
++        l1_enabled = self.l1_loss_alpha > 0
++        confidence_enabled = self.confidence_loss_enabled
++        weights_chunk = active_weights.float()
++        chunk_count = float(active_hidden.size(0))
++        draft_logits: Optional[torch.Tensor] = None
++        draft_probs: Optional[torch.Tensor] = None
++        target_probs: Optional[torch.Tensor] = None
++
++        if not use_fused and active_draft_log_probs is not None:
++            draft_probs = active_draft_log_probs.exp()
++        elif use_fused and active_draft_logits is not None:
++            draft_logits = active_draft_logits
++        else:
++            draft_logits = F.linear(active_hidden, lm_head_weight)
++            markov_bias = self._markov_bias_for_active(
++                active_hidden=active_hidden,
++                active_prev_tokens=active_prev_tokens,
++                restricted_vocab=None,
++            )
++            if markov_bias is not None:
++                draft_logits = draft_logits + markov_bias
++            if not use_fused:
++                draft_probs = torch.softmax(draft_logits.float(), dim=-1)
++
++        with torch.no_grad():
++            target_logits = (
++                active_target_logits
++                if active_target_logits is not None
++                else F.linear(active_target_hidden, lm_head_weight)
++            )
++            if not use_fused:
++                target_probs = torch.softmax(target_logits.float(), dim=-1)
++
++        if use_fused:
++            if draft_logits is None:
++                raise RuntimeError(
++                    "DSpark fused distribution loss requires draft logits"
++                )
++            if l1_enabled:
++                tv = fused_total_variation(draft_logits, target_logits)
++            else:
++                with torch.no_grad():
++                    tv = fused_total_variation(draft_logits, target_logits)
++            l1_dist = 2.0 * tv
++            probabilistic_target = (1.0 - tv).clamp(0.0, 1.0)
++        else:
++            if draft_probs is None:
++                if draft_logits is None:
++                    raise RuntimeError(
++                        "DSpark distribution loss requires draft logits or "
++                        "probabilities"
++                    )
++                draft_probs = torch.softmax(draft_logits.float(), dim=-1)
++            if l1_enabled:
++                l1_dist = (draft_probs - target_probs).abs().sum(dim=-1)
++            else:
++                with torch.no_grad():
++                    l1_dist = (draft_probs - target_probs).abs().sum(dim=-1)
++            probabilistic_target = (1.0 - 0.5 * l1_dist).clamp(0.0, 1.0)
++
++        l1_sum = (
++            (l1_dist * weights_chunk).sum()
++            if l1_enabled
++            else weights_chunk.new_zeros(())
++        )
++        l1_den = weights_chunk.sum() if l1_enabled else weights_chunk.new_zeros(())
++        conf_sum = weights_chunk.new_zeros(())
++        conf_den = weights_chunk.new_zeros(())
++        accept_sum = weights_chunk.new_zeros(())
++        pred_sum = weights_chunk.new_zeros(())
++        lk_sum = weights_chunk.new_zeros(())
++        lk_den = (
++            weights_chunk.sum()
++            if self.lk_loss_alpha > 0
++            else weights_chunk.new_zeros(())
++        )
++        acceptance_sum = weights_chunk.new_zeros(())
++        forward_kl_sum = weights_chunk.new_zeros(())
++        tv_sum = weights_chunk.new_zeros(())
++        weighted_forward_kl_sum = weights_chunk.new_zeros(())
++        weighted_tv_sum = weights_chunk.new_zeros(())
++        diagnostic_count = weights_chunk.new_zeros(())
++
++        if self.lk_loss_alpha > 0:
++            draft_lk_source = (
++                active_draft_log_probs.float()
++                if active_draft_log_probs is not None
++                else draft_logits.float()
++                if draft_logits is not None
++                else None
++            )
++            if draft_lk_source is None:
++                raise RuntimeError(
++                    "DSpark LK loss requires draft logits or log probabilities"
++                )
++            draft_lk_probs = torch.softmax(
++                draft_lk_source / self.lk_temperature, dim=-1
++            )
++            target_lk_probs = torch.softmax(
++                target_logits.float() / self.lk_temperature, dim=-1
++            )
++            if self.lk_loss_type == "adaptive_hybrid":
++                acceptance, forward_kl, tv = adaptive_hybrid_loss_components(
++                    draft_lk_probs, target_lk_probs, target_lk_probs
++                )
++                diagnostic_count = weights_chunk.new_tensor(chunk_count)
++                acceptance_sum = acceptance.sum()
++                forward_kl_sum = forward_kl.sum()
++                tv_sum = tv.sum()
++                weighted_forward_kl_sum = (forward_kl * weights_chunk).sum()
++                weighted_tv_sum = (tv * weights_chunk).sum()
++            else:
++                lk_loss = negative_log_acceptance_loss(
++                    draft_lk_probs, target_lk_probs
++                )
++                lk_sum = (lk_loss * weights_chunk).sum()
++
++        if confidence_enabled:
++            if self.confidence_target_mode == "greedy":
++                draft_source = draft_probs if draft_probs is not None else draft_logits
++                if draft_source is None:
++                    raise RuntimeError(
++                        "DSpark greedy confidence target requires draft logits"
++                    )
++                if target_probs is None:
++                    target_probs = torch.softmax(target_logits.float(), dim=-1)
++                acceptance_target = (
++                    target_probs.gather(
++                        -1, draft_source.argmax(dim=-1, keepdim=True)
++                    )
++                    .squeeze(-1)
++                    .detach()
++                )
++            else:
++                acceptance_target = probabilistic_target.detach()
++            confidence_logits = self.draft_model.predict_confidence(
++                active_hidden, prev_token_ids=active_prev_tokens
++            )
++            if confidence_logits is None:
++                raise ValueError(
++                    "DSpark confidence loss requires draft_model.confidence_head"
++                )
++            if confidence_logits.shape != l1_dist.shape:
++                raise ValueError(
++                    "DSpark confidence logits must match the active-token shape: "
++                    f"expected={tuple(l1_dist.shape)} got={tuple(confidence_logits.shape)}"
++                )
++            bce = F.binary_cross_entropy_with_logits(
++                confidence_logits.float(), acceptance_target, reduction="none"
++            )
++            finite_confidence = torch.isfinite(bce)
++            confidence_weights = weights_chunk * finite_confidence.to(
++                dtype=weights_chunk.dtype
++            )
++            conf_sum = (
++                torch.where(finite_confidence, bce, torch.zeros_like(bce))
++                * confidence_weights
++            ).sum()
++            conf_den = confidence_weights.sum()
++            accept_sum = (acceptance_target * confidence_weights).sum()
++            pred_sum = (
++                confidence_logits.detach().float().sigmoid()
++                * confidence_weights
++            ).sum()
++
++        return (
++            l1_sum,
++            l1_den,
++            conf_sum,
++            conf_den,
++            accept_sum,
++            pred_sum,
++            lk_sum,
++            lk_den,
++            diagnostic_count,
++            acceptance_sum,
++            forward_kl_sum,
++            tv_sum,
++            weighted_forward_kl_sum,
++            weighted_tv_sum,
++        )
++
+     def _should_debug_log(self) -> bool:
+         if not self.debug_log:
+             return False
+@@ -1126,6 +1239,13 @@ class DSparkTrainingModel(DFlashTrainingModel):
+         active_log_probs = None
+         restricted_vocab = None
+         use_fused_loss = self._use_fused_distribution_loss(device)
++        active_top1_ids = None
++        active_topk_ids = None
++        loss_recompute_enabled = (
++            bool(self.loss_recompute)
++            and active_hidden.shape[0]
++            >= int(getattr(self, "loss_recompute_min_rows", 1792))
++        )
+         vat_loss = flat_hidden[:0].sum()
+         vat_metrics = {}
+         if self.vat_objective is not None:
+@@ -1481,6 +1601,37 @@ class DSparkTrainingModel(DFlashTrainingModel):
+             else {}
+         )
+         loss = loss + vat_loss
++        if (
++            loss_recompute_enabled
++            and 0 < self.loss_chunk_size < active_hidden.shape[0]
++            and not (
++                bool(getattr(self, "enable_standalone_training_metrics", False))
++                or logger.isEnabledFor(logging.DEBUG)
++                or self._should_debug_log()
++            )
++            and self.opd_objective is None
++            and self.vat_objective is None
++            and active_logits is not None
++        ):
++            # The projection has already been replayed chunk-by-chunk. Keeping
++            # all [rows, vocab] logits solely for metrics defeats that memory
++            # bound. Metrics remain available when explicitly enabled.
++            with torch.no_grad():
++                diagnostic_logits = F.linear(active_hidden, lm_head_weight)
++                diagnostic_bias = self._markov_bias_for_active(
++                    active_hidden=active_hidden,
++                    active_prev_tokens=active_prev_tokens,
++                    restricted_vocab=None,
++                )
++                if diagnostic_bias is not None:
++                    diagnostic_logits = diagnostic_logits + diagnostic_bias
++                active_top1_ids = diagnostic_logits.argmax(dim=-1)
++                metric_topk = min(5, int(diagnostic_logits.shape[-1]))
++                active_topk_ids = diagnostic_logits.topk(
++                    metric_topk, dim=-1
++                ).indices
++            active_logits = None
++            active_log_probs = None
+         with torch.no_grad():
+             flat_eval_mask = eval_mask.reshape(-1)
+             binary_eval_mask = flat_eval_mask & (flat_weights > 0)
+@@ -1503,10 +1654,21 @@ class DSparkTrainingModel(DFlashTrainingModel):
+                     top_tokens = restricted_vocab[
+                         active_logits.topk(topk, dim=-1).indices
+                     ]
++                elif active_top1_ids is not None:
++                    pred_tokens = active_top1_ids
++                    top_tokens = active_topk_ids
++                    topk = int(top_tokens.shape[-1])
+                 else:
+                     pred_tokens = active_logits.argmax(dim=-1)
+                     topk = min(5, active_logits.shape[-1])
+                     top_tokens = active_logits.topk(topk, dim=-1).indices
++            elif active_top1_ids is not None and active_targets.numel() > 0:
++                pred_tokens = active_top1_ids
++                top_tokens = active_topk_ids
++                topk = int(top_tokens.shape[-1])
++            if active_targets.numel() > 0 and (
++                active_logits is not None or active_top1_ids is not None
++            ):
+                 active_correct = pred_tokens.eq(active_targets)
+                 correct[active_mask] = active_correct
+                 top1_correct = active_correct.float().sum()
+@@ -2031,9 +2193,23 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
+                     self.config.model.get("trust_remote_code", False)
+                 ),
+             )
++        if bool(
++            training_cfg.get(
++                "enable_drafter_gradient_checkpointing",
++                training_cfg.get("enable_gradient_checkpointing", False),
++            )
++        ):
++            draft_model.gradient_checkpointing_enable(
++                gradient_checkpointing_kwargs={"use_reentrant": False}
++            )
+         clip = training_cfg.get("hidden_state_clip_value", 1.0e4)
+         return DSparkTrainingModel(
+             draft_model=draft_model,
++            loss_recompute=bool(training_cfg.get("loss_recompute", False)),
++            loss_chunk_size=int(training_cfg.get("loss_chunk_size", 0)),
++            loss_recompute_min_rows=int(
++                training_cfg.get("loss_recompute_min_rows", 1792)
++            ),
+             verifier_norm=verifier_norm,
+             target_hidden_clip_value=float(clip)
+             if clip is not None and float(clip) > 0
+diff --git a/verl_speco/backends/dsv4_dspark_trainer_backend.py b/verl_speco/backends/dsv4_dspark_trainer_backend.py
+index d9dd304..4129211 100644
+--- a/verl_speco/backends/dsv4_dspark_trainer_backend.py
++++ b/verl_speco/backends/dsv4_dspark_trainer_backend.py
+@@ -657,8 +657,22 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
+                 )
+                 self.target_lm_head = TargetHead(lm_head_weight)
+ 
++        if bool(
++            training_cfg.get(
++                "enable_drafter_gradient_checkpointing",
++                training_cfg.get("enable_gradient_checkpointing", False),
++            )
++        ):
++            draft_model.gradient_checkpointing_enable(
++                gradient_checkpointing_kwargs={"use_reentrant": False}
++            )
+         return DSparkTrainingModel(
+             draft_model=draft_model,
++            loss_recompute=bool(training_cfg.get("loss_recompute", False)),
++            loss_chunk_size=int(training_cfg.get("loss_chunk_size", 0)),
++            loss_recompute_min_rows=int(
++                training_cfg.get("loss_recompute_min_rows", 1792)
++            ),
+             block_size=int(
+                 training_cfg.get(
+                     "dsv4_dspark_block_size",
+diff --git a/verl_speco/config/speco_base.yaml b/verl_speco/config/speco_base.yaml
+index b86ced5..49d8ffe 100644
+--- a/verl_speco/config/speco_base.yaml
++++ b/verl_speco/config/speco_base.yaml
+@@ -432,6 +432,19 @@ actor_rollout_ref:
+         # Rows per chunk when computing DFlash/DSpark LK terms (bounds [rows, vocab]
+         # fp32 temporaries; 0 disables chunking). Chunks are recomputed in backward.
+         lk_chunk_size: 1024
++        # SpecForge-style loss execution. When enabled, chunk the vocabulary
++        # projection and retained loss intermediates, then replay each chunk
++        # during backward. A single chunk is never replayed; zero disables
++        # splitting. This bounds loss-phase memory for long sequences.
++        loss_recompute: false
++        loss_chunk_size: 0
++        # The replay frame has fixed overhead. For the measured Qwen3-8B
++        # vocabulary/head (151936 BF16), 1792 flattened rows is the crossover;
++        # lower this only after validating another model's memory ratio.
++        loss_recompute_min_rows: 1792
++        # Recompute each DFlash-family decoder layer during backward. This is
++        # independent of loss_recompute and targets long-context activations.
++        enable_drafter_gradient_checkpointing: false
+         eagle3_ce_loss_alpha: 1.0
+         eagle3_lk_loss_alpha: 0.0
+         # alpha: -log acceptance; adaptive_hybrid: lambda * KL + (1-lambda) * TV.
+diff --git a/verl_speco/models/dflash/modeling_dflash.py b/verl_speco/models/dflash/modeling_dflash.py
+index c3bf10f..b0ece18 100644
+--- a/verl_speco/models/dflash/modeling_dflash.py
++++ b/verl_speco/models/dflash/modeling_dflash.py
+@@ -20,6 +20,7 @@ import torch.nn as nn
+ import torch.nn.functional as F
+ from huggingface_hub import snapshot_download
+ from safetensors import safe_open
++from torch.utils.checkpoint import checkpoint
+ from transformers import PretrainedConfig, PreTrainedModel
+ 
+ from ..eagle.base import resolve_embedding_key
+@@ -298,6 +299,7 @@ class DFlashDraftModel(PreTrainedModel):
+     _no_split_modules = ["DFlashDecoderLayer"]
+     _tied_weights_keys: list[str] = []
+     all_tied_weights_keys: list[str] = []
++    supports_gradient_checkpointing = True
+ 
+     def __init__(self, config: PretrainedConfig):
+         super().__init__(config)
+@@ -352,6 +354,20 @@ class DFlashDraftModel(PreTrainedModel):
+             [DFlashDecoderLayer(config) for _ in range(self.num_layers)]
+         )
+         self.norm = DFlashRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
++        self.gradient_checkpointing = False
++
++    def gradient_checkpointing_enable(self, gradient_checkpointing_kwargs=None):
++        """Enable SpecForge-style decoder-layer activation replay."""
++        options = dict(gradient_checkpointing_kwargs or {})
++        if options.pop("use_reentrant", False) is not False or options:
++            raise ValueError(
++                "DFlashDraftModel supports only use_reentrant=False for "
++                "decoder-layer activation checkpointing"
++            )
++        self.gradient_checkpointing = True
++
++    def gradient_checkpointing_disable(self):
++        self.gradient_checkpointing = False
+ 
+     def extract_context_feature(
+         self, all_hidden_states: list[torch.Tensor]
+@@ -383,20 +399,41 @@ class DFlashDraftModel(PreTrainedModel):
+             dense_attention_mask if isinstance(dense_attention_mask, list) else None
+         )
+         for index, layer in enumerate(self.layers):
+-            draft_hidden = layer(
+-                draft_hidden=draft_hidden,
+-                context_hidden=context_feature,
+-                draft_position_ids=draft_position_ids,
+-                context_position_ids=context_position_ids,
+-                block_mask=block_masks[index]
+-                if block_masks is not None
+-                else block_mask,
+-                dense_attention_mask=(
+-                    dense_masks[index]
+-                    if dense_masks is not None
+-                    else dense_attention_mask
+-                ),
++            layer_block_mask = (
++                block_masks[index] if block_masks is not None else block_mask
+             )
++            layer_dense_mask = (
++                dense_masks[index]
++                if dense_masks is not None
++                else dense_attention_mask
++            )
++            if (
++                self.gradient_checkpointing
++                and self.training
++                and torch.is_grad_enabled()
++            ):
++                # SpecForge stores layer inputs and recomputes the decoder layer
++                # during backward. Non-reentrant recomputation preserves normal
++                # module hooks and gradients through frozen context inputs.
++                draft_hidden = checkpoint(
++                    layer,
++                    draft_hidden,
++                    context_feature,
++                    draft_position_ids,
++                    context_position_ids,
++                    layer_block_mask,
++                    layer_dense_mask,
++                    use_reentrant=False,
++                )
++            else:
++                draft_hidden = layer(
++                    draft_hidden=draft_hidden,
++                    context_hidden=context_feature,
++                    draft_position_ids=draft_position_ids,
++                    context_position_ids=context_position_ids,
++                    block_mask=layer_block_mask,
++                    dense_attention_mask=layer_dense_mask,
++                )
+         return self.norm(draft_hidden)
+ 
+     def freeze_embedding(self) -> None:
+diff --git a/verl_speco/trainer/base_trainer.py b/verl_speco/trainer/base_trainer.py
+index de40de2..e329a3c 100644
+--- a/verl_speco/trainer/base_trainer.py
++++ b/verl_speco/trainer/base_trainer.py
+@@ -7871,6 +7871,10 @@ class DrafterBaseTrainer:
+         allow_zero_accumulation = batch.get("_speco_allow_zero_accumulation") is True
+         if accumulation_index == 0:
+             self.optimizer.zero_grad(set_to_none=True)
++            if _env_flag_enabled("VERL_DRAFTER_STEP_MEMORY"):
++                reset_peak = getattr(self.device_module, "reset_peak_memory_stats", None)
++                if callable(reset_peak):
++                    reset_peak()
+             self._current_accumulation_valid_tokens = 0.0
+             self._current_accumulation_vloss_sum = 0.0
+             self._current_accumulation_ploss_sum = 0.0
+@@ -7987,6 +7991,19 @@ class DrafterBaseTrainer:
+                 loss_key, 0.0
+             ) + float(loss.detach().float().item())
+ 
++        if _env_flag_enabled("VERL_DRAFTER_STEP_MEMORY"):
++            reset_peak = getattr(self.device_module, "reset_peak_memory_stats", None)
++            if callable(reset_peak):
++                reset_peak()
++            logger.warning(
++                "[DrafterMemoryPhase] rank=%s step=%s phase=forward_ready "
++                "allocated_bytes=%s peak_allocated_bytes=%s",
++                self.rank,
++                step,
++                int(self.device_module.memory_allocated()),
++                int(self.device_module.max_memory_allocated()),
++            )
++
+         # Backward on this rank's local loss sums: the metric all-reduce above is
+         # outside the autograd graph, so each rank's backward carries only its own
+         # contribution, and FSDP then averages gradients across the same
+@@ -8000,6 +8017,20 @@ class DrafterBaseTrainer:
+             local_loss = local_loss / denom
+         backward_ts = training_stage_clock(self)
+         local_loss.backward()
++        self.record_training_timing(
++            "timing_s/drafter_backward", training_stage_clock(self) - backward_ts
++        )
++        if _env_flag_enabled("VERL_DRAFTER_STEP_MEMORY"):
++            peak = int(self.device_module.max_memory_allocated())
++            allocated = int(self.device_module.memory_allocated())
++            logger.warning(
++                "[DrafterMemoryPhase] rank=%s step=%s phase=backward "
++                "peak_allocated_bytes=%s allocated_bytes=%s",
++                self.rank,
++                step,
++                peak,
++                allocated,
++            )
+         if self._is_ep_active():
+             # EP keeps each rank's experts local; non-expert params are
+             # replicated and need a manual gradient all-reduce.
+@@ -8010,9 +8041,6 @@ class DrafterBaseTrainer:
+             # clipping so expert and shared gradients follow the same global
+             # objective.
+             self._scale_ep_expert_grads(1.0 / float(reduce_world_size))
+-        self.record_training_timing(
+-            "timing_s/drafter_backward", training_stage_clock(self) - backward_ts
+-        )
+ 
+         # 更新权重
+         if accumulation_index + 1 < accumulation_steps:
+-- 
+2.34.1
+
+
+From bb953b8031242fbc0c7ba7e5880fec24ae5eca47 Mon Sep 17 00:00:00 2001
+From: zhanghuaping <zhanghuaping2@huawei.com>
+Date: Mon, 7 Dec 2026 06:29:25 +0000
+Subject: [PATCH 2/3] fix(drafter): preserve DFlash recompute diagnostics
+
+Compute top-1/top-k diagnostics from chunked no-grad projections when loss recomputation releases full logits. This keeps DFlash accuracy metrics available without restoring the full differentiable [rows, vocab] tensor.
+
+Signed-off-by: zhanghuaping <zhanghuaping2@huawei.com>
+---
+ tests/unit/test_loss_recompute.py             | 60 +++++++++++++++++++
+ verl_speco/backends/dflash_trainer_backend.py | 57 ++++++++++++++++--
+ 2 files changed, 111 insertions(+), 6 deletions(-)
+
+diff --git a/tests/unit/test_loss_recompute.py b/tests/unit/test_loss_recompute.py
+index 4b14c50..a51f1cc 100644
+--- a/tests/unit/test_loss_recompute.py
++++ b/tests/unit/test_loss_recompute.py
+@@ -106,3 +106,63 @@ def test_loss_checkpoint_selects_bounded_memory_mode() -> None:
+     ) as call:
+         DFlashTrainingModel._loss_checkpoint(lambda x: x, value)
+     assert call.call_args.kwargs["use_reentrant"] is False
++
++
++def test_dflash_recompute_keeps_accuracy_diagnostics() -> None:
++    from verl_speco.backends.dflash_trainer_backend import DFlashTrainingModel
++
++    torch.manual_seed(211)
++    draft_model = DFlashDraftModel(_config())
++    model = DFlashTrainingModel(
++        draft_model=draft_model,
++        block_size=2,
++        num_anchors=2,
++        loss_recompute=True,
++        loss_chunk_size=1,
++        loss_recompute_min_rows=0,
++    ).eval()
++    model.loss_decay_gamma = 0.0
++    # Avoid the production vocabulary and backbone here: the assertion targets
++    # the metric projection after a recomputed loss releases its full logits.
++    batch_size, rows, hidden_size = 1, 3, model.config.hidden_size
++    vocab = model.config.vocab_size
++    hidden = torch.randn(batch_size, rows, hidden_size, requires_grad=True)
++    targets = torch.randint(0, vocab, (batch_size, rows))
++    mask = torch.ones(batch_size, rows)
++    head = torch.randn(vocab, hidden_size)
++    model.draft_model.extract_context_feature = lambda _: hidden[:, :1]
++    model.draft_model.layers = torch.nn.ModuleList()
++    model.draft_model.norm = torch.nn.Identity()
++
++    def sample_anchors(seq_len, loss_mask, device, document_ids=None):
++        del seq_len, loss_mask, device, document_ids
++        return torch.tensor([[0, 1]]), torch.tensor([[True, True]])
++
++    model._sample_anchor_positions = sample_anchors
++    model._build_label_tensors = lambda **_: (
++        targets,
++        torch.zeros_like(targets),
++        torch.ones(batch_size, 2, 2, dtype=torch.bool),
++        torch.tensor([[0, 1], [1, 2]]),
++    )
++    model._create_noise_embed = lambda *args, **kwargs: torch.randn(
++        batch_size, 4, hidden_size, requires_grad=True
++    )
++    model._gather_dflash_aligned_target_hidden = staticmethod(lambda *args: None)
++    model.draft_model.config.use_sliding_window = False
++    model.draft_model.config.sliding_window = None
++
++    _, accuracy, *_rest, diagnostics = model(
++        input_ids=torch.arange(rows).reshape(batch_size, rows) % vocab,
++        hidden_states_list=[hidden],
++        loss_mask=mask,
++        lm_head_weight=head,
++    )
++    assert diagnostics["quality_token_count"].item() == 2
++    assert diagnostics["eval_token_count"].item() == 2
++    assert diagnostics["top1_correct_count"].item() == diagnostics[
++        "correct_count"
++    ].item()
++    assert accuracy.item() == diagnostics["correct_count"].item() / diagnostics[
++        "eval_token_count"
++    ].clamp_min(1).item()
+diff --git a/verl_speco/backends/dflash_trainer_backend.py b/verl_speco/backends/dflash_trainer_backend.py
+index 8132776..a27fa77 100644
+--- a/verl_speco/backends/dflash_trainer_backend.py
++++ b/verl_speco/backends/dflash_trainer_backend.py
+@@ -1150,15 +1150,64 @@ class DFlashTrainingModel(nn.Module):
+             quality_token_count = torch.zeros((), dtype=torch.float32, device=device)
+             quality_topk = 5
+             quality_step_stats = []
++            active_top1_ids = None
++            active_topk = None
+             if active_logits is not None:
+-                quality_mask = finite_loss
+-                quality_token_count = quality_mask.float().sum()
++                quality_topk = min(5, int(active_logits.size(-1)))
+                 if self.loss_mode in {"restricted_ce", "sampled_ce"}:
+                     active_top1_ids = restricted_vocab[
+                         torch.argmax(active_logits, dim=-1)
+                     ]
+                 else:
+                     active_top1_ids = torch.argmax(active_logits, dim=-1)
++                if quality_topk > 1:
++                    active_topk = active_logits.topk(quality_topk, dim=-1).indices
++                    if self.loss_mode in {"restricted_ce", "sampled_ce"}:
++                        active_topk = restricted_vocab[active_topk]
++                else:
++                    active_topk = active_top1_ids.unsqueeze(-1)
++            elif recompute_enabled and active_targets.numel() > 0:
++                # Replay released the differentiable logits. Re-project each
++                # metric chunk without autograd and retain only sparse token IDs;
++                # this preserves the public diagnostics without restoring the
++                # full [rows, vocab] tensor or its backward graph.
++                metric_vocab = (
++                    int(restricted_vocab.numel())
++                    if restricted_vocab is not None
++                    else int(lm_head_weight.size(0))
++                )
++                quality_topk = min(5, metric_vocab)
++                metric_chunk = max(
++                    1,
++                    checkpoint_chunk_size
++                    if checkpoint_chunk_size > 0
++                    else active_hidden.size(0),
++                )
++                top1_parts = []
++                topk_parts = []
++                for start in range(0, active_hidden.size(0), metric_chunk):
++                    end = min(start + metric_chunk, active_hidden.size(0))
++                    metric_logits = F.linear(
++                        active_hidden[start:end],
++                        (
++                            restricted_weight
++                            if restricted_weight is not None
++                            else lm_head_weight
++                        ),
++                    )
++                    top1_local = metric_logits.argmax(dim=-1)
++                    topk_local = metric_logits.topk(quality_topk, dim=-1).indices
++                    if restricted_vocab is not None:
++                        top1_local = restricted_vocab[top1_local]
++                        topk_local = restricted_vocab[topk_local]
++                    top1_parts.append(top1_local)
++                    topk_parts.append(topk_local)
++                active_top1_ids = torch.cat(top1_parts)
++                active_topk = torch.cat(topk_parts)
++
++            if active_top1_ids is not None:
++                quality_mask = finite_loss
++                quality_token_count = quality_mask.float().sum()
+                 active_pred_ids = active_top1_ids
+                 correct[active_mask] = active_pred_ids == active_targets
+                 if quality_mask.any():
+@@ -1167,11 +1216,7 @@ class DFlashTrainingModel(nn.Module):
+                         .float()
+                         .sum()
+                     )
+-                    quality_topk = min(5, int(active_logits.size(-1)))
+                     if quality_topk > 1:
+-                        active_topk = active_logits.topk(quality_topk, dim=-1).indices
+-                        if self.loss_mode in {"restricted_ce", "sampled_ce"}:
+-                            active_topk = restricted_vocab[active_topk]
+                         top5_correct_count = (
+                             (
+                                 active_topk[quality_mask]
+-- 
+2.34.1
+
+
+From 68f79786a602454f75bfcbe927dbe7779ff4b648 Mon Sep 17 00:00:00 2001
+From: zhanghuaping <zhanghuaping2@huawei.com>
+Date: Mon, 7 Dec 2026 06:48:01 +0000
+Subject: [PATCH 3/3] fix(dflash2): recompute selector projections in chunks
+
+Keep selector gradients without retaining full-vocabulary logits when loss recomputation releases them. Preserve DDP coverage for zero-row padding ranks and remove unfinished Domino wiring from this setting.
+
+Signed-off-by: zhanghuaping <zhanghuaping2@huawei.com>
+---
+ docs/loss_recompute.md                        |   7 +-
+ .../test_dflash2_backend_contract.py          |   1 +
+ tests/unit/test_loss_recompute.py             |  80 +++++++++++
+ .../backends/dflash2_trainer_backend.py       | 133 +++++++++++++-----
+ verl_speco/backends/dflash_trainer_backend.py |   2 +
+ verl_speco/backends/domino_trainer_backend.py |  11 --
+ 6 files changed, 183 insertions(+), 51 deletions(-)
+
+diff --git a/docs/loss_recompute.md b/docs/loss_recompute.md
+index 74e2db4..906faa7 100644
+--- a/docs/loss_recompute.md
++++ b/docs/loss_recompute.md
+@@ -32,9 +32,10 @@ actor_rollout_ref:
+ - `enable_drafter_gradient_checkpointing` replays each DFlash-family decoder
+   layer. It is independent of loss recomputation.
+ 
+-The split applies to DFlash, DFlash2, Domino, and DSpark. DSpark's L1,
+-confidence, and LK terms share each chunk; adaptive LK still uses whole-set
+-statistics.
++The split applies to DFlash, DFlash2, DSpark, and DSV4-DSpark. DFlash2's
++candidate-selector projection is also chunked. DSpark's L1, confidence, and LK
++terms share each chunk; adaptive LK still uses whole-set statistics. Domino
++keeps its specialized whole-block forward and is not enabled by this setting.
+ 
+ ## Semantics
+ 
+diff --git a/tests/integration/test_dflash2_backend_contract.py b/tests/integration/test_dflash2_backend_contract.py
+index 45fe8f9..e121a38 100644
+--- a/tests/integration/test_dflash2_backend_contract.py
++++ b/tests/integration/test_dflash2_backend_contract.py
+@@ -388,6 +388,7 @@ def test_selector_loss_does_not_backprop_into_the_backbone() -> None:
+         active_logits=active_logits,
+         active_targets=torch.randint(0, config.vocab_size, (n_rows,)),
+         active_weights=torch.ones(n_rows),
++        lm_head_weight=active_logits.detach(),
+     )
+     loss.backward()
+ 
+diff --git a/tests/unit/test_loss_recompute.py b/tests/unit/test_loss_recompute.py
+index a51f1cc..04348eb 100644
+--- a/tests/unit/test_loss_recompute.py
++++ b/tests/unit/test_loss_recompute.py
+@@ -166,3 +166,83 @@ def test_dflash_recompute_keeps_accuracy_diagnostics() -> None:
+     assert accuracy.item() == diagnostics["correct_count"].item() / diagnostics[
+         "eval_token_count"
+     ].clamp_min(1).item()
++
++
++def test_dflash2_selector_recompute_matches_full_gradients() -> None:
++    from verl_speco.backends.dflash2_trainer_backend import DFlash2TrainingModel
++    from verl_speco.models.dflash2 import DFlash2Config, DFlash2DraftModel
++
++    config = DFlash2Config(
++        hidden_size=8,
++        intermediate_size=16,
++        num_hidden_layers=1,
++        num_attention_heads=2,
++        num_key_value_heads=2,
++        vocab_size=32,
++        num_target_layers=4,
++        num_context_layers=2,
++        target_hidden_size=8,
++        target_num_hidden_layers=4,
++        target_layer_ids=[1, 3],
++        mask_token_id=31,
++        block_size=4,
++        num_anchors=2,
++        conv_kernel_size=2,
++        conv_group_size=4,
++        selector_rank=6,
++        selector_top_k=5,
++    )
++    torch.manual_seed(311)
++    rows, batch = 8, 1
++    active_hidden = torch.randn(rows, config.hidden_size, requires_grad=True)
++    lm_head = torch.randn(config.vocab_size, config.hidden_size, requires_grad=True)
++    input_ids = torch.randint(0, config.vocab_size, (batch, 2 * config.block_size + 1))
++    safe_label_indices = torch.arange(
++        1, 1 + 2 * config.block_size
++    ).reshape(batch, 2, config.block_size)
++    active_mask = torch.ones(batch * 2 * config.block_size, dtype=torch.bool)
++    active_targets = torch.randint(0, config.vocab_size, (rows,))
++    active_weights = torch.ones(rows)
++    model = DFlash2TrainingModel(
++        draft_model=DFlash2DraftModel(config),
++        block_size=config.block_size,
++        num_anchors=config.num_anchors,
++        loss_recompute=True,
++        loss_chunk_size=3,
++        loss_recompute_min_rows=0,
++    )
++
++    def run(recompute: bool):
++        for parameter in model.parameters():
++            parameter.grad = None
++        active_hidden.grad = None
++        lm_head.grad = None
++        model.loss_recompute = recompute
++        active_logits = None if recompute else torch.nn.functional.linear(
++            active_hidden.detach(), lm_head
++        )
++        active_hidden.grad = None
++        lm_head.grad = None
++        loss, _ = model._auxiliary_loss(
++            input_ids=input_ids,
++            safe_label_indices=safe_label_indices,
++            active_mask=active_mask,
++            active_hidden=active_hidden,
++            active_logits=active_logits,
++            active_targets=active_targets,
++            active_weights=active_weights,
++            lm_head_weight=lm_head,
++        )
++        loss.backward()
++        selector_grads = [
++            parameter.grad.detach().clone()
++            for name, parameter in model.draft_model.candidate_selector.named_parameters()
++            if name != "hidden_projection.weight"
++        ]
++        return loss.detach(), selector_grads
++
++    expected = run(False)
++    actual = run(True)
++    torch.testing.assert_close(actual[0], expected[0], rtol=1e-5, atol=1e-6)
++    for actual_grad, expected_grad in zip(actual[1], expected[1], strict=True):
++        torch.testing.assert_close(actual_grad, expected_grad, rtol=1e-5, atol=1e-6)
+diff --git a/verl_speco/backends/dflash2_trainer_backend.py b/verl_speco/backends/dflash2_trainer_backend.py
+index f4f3894..7470b9b 100644
+--- a/verl_speco/backends/dflash2_trainer_backend.py
++++ b/verl_speco/backends/dflash2_trainer_backend.py
+@@ -72,6 +72,7 @@ class DFlash2TrainingModel(DFlashTrainingModel):
+         active_logits,
+         active_targets,
+         active_weights,
++        lm_head_weight,
+         loss_scale=None,
+     ):
+         selector = self.draft_model.candidate_selector
+@@ -79,24 +80,6 @@ class DFlash2TrainingModel(DFlashTrainingModel):
+             return None, {}
+ 
+         device = active_hidden.device
+-        if active_logits is None:
+-            # Keep the selector in the DDP graph on padding ranks and windows
+-            # where all labels were masked.
+-            active_logits = active_hidden.new_empty(
+-                (0, selector.successor_codebook.num_embeddings)
+-            )
+-        top_k = min(selector.top_k, active_logits.shape[-1])
+-        # Detach the backbone inputs. The selector is an auxiliary head that
+-        # re-ranks whatever the drafter already produced, so its objective must
+-        # not reshape the drafter itself: torch.topk passes gradient through the
+-        # selected logits, and hidden_projection would otherwise push gradient
+-        # back through the backbone as well. Leaving them attached also breaks
+-        # any DFlash/DFlash2 comparison, because the two backbones would then be
+-        # trained under different effective objectives rather than differing
+-        # only by architecture.
+-        unary, candidates = torch.topk(
+-            active_logits.detach(), top_k, dim=-1, sorted=False
+-        )
+         selector_hidden = active_hidden.detach()
+ 
+         # Teacher-forced predecessor: the token immediately before the slot this
+@@ -106,25 +89,101 @@ class DFlash2TrainingModel(DFlashTrainingModel):
+         flat_predecessor_indices = predecessor_indices.flatten(1)
+         predecessor_ids = torch.gather(input_ids, 1, flat_predecessor_indices)
+         predecessor_ids = predecessor_ids.reshape(-1)[active_mask]
+-
+-        scores = selector.pair_scores(
+-            selector_hidden, unary.float(), candidates, predecessor_ids
+-        )
+-
+-        # The selector can only learn on rows whose ground truth survived the
+-        # drafter's own top-k; elsewhere there is no correct choice to make.
+-        # Those rows are zero-weighted rather than sliced out, so the autograd
+-        # graph covers the same parameters on every rank. Slicing here would
+-        # make the selector parameters receive gradients only on the ranks that
+-        # happened to have coverage this step, which desyncs the FSDP2/DDP
+-        # gradient reduction.
+-        target_hits = candidates == active_targets.unsqueeze(-1)
+-        learnable = target_hits.any(dim=-1)
+-        # argmax over an all-False row yields 0; the row is masked out below.
+-        row_targets = torch.argmax(target_hits.int(), dim=-1)
+-        per_row = F.cross_entropy(scores, row_targets, reduction="none")
+-        finite = torch.isfinite(per_row)
+-        per_row = torch.where(finite, per_row, torch.zeros_like(per_row))
++        if active_logits is None:
++            if selector_hidden.size(0) == 0:
++                # A padding rank has no selector rows, but the selector must
++                # still enter the backward graph so DDP sees identical
++                # parameter usage across ranks. Apply it to one detached dummy
++                # row and multiply the result by zero.
++                unary = selector.successor_codebook.weight.new_zeros((1, 1))
++                scores = selector.pair_scores(
++                    selector.hidden_projection.weight.new_zeros(
++                        (1, selector.hidden_projection.in_features)
++                    ),
++                    unary,
++                    selector.successor_codebook.weight.new_zeros(
++                        (1, 1), dtype=torch.long
++                    ),
++                    predecessor_ids.new_zeros((1,)),
++                )
++                zero_loss = scores.sum() * 0.0
++                with torch.no_grad():
++                    zero = zero_loss.detach()
++                    metrics = {
++                        "selector_loss": zero,
++                        "selector_loss_sum": zero,
++                        "selector_weight_count": zero,
++                        "selector_correct_count": zero,
++                        "selector_base_correct_count": zero,
++                        "selector_token_count": zero,
++                        "selector_coverage_count": zero,
++                        "selector_active_count": zero,
++                    }
++                return self.selector_loss_weight * zero_loss, metrics
++            chunk_size = max(
++                1,
++                int(self.loss_chunk_size)
++                if self.loss_recompute and self.loss_chunk_size > 0
++                else selector_hidden.size(0),
++            )
++            score_parts = []
++            unary_parts = []
++            scores_parts = []
++            target_parts = []
++            learnable_parts = []
++            finite_parts = []
++            for start in range(0, selector_hidden.size(0), chunk_size):
++                end = min(start + chunk_size, selector_hidden.size(0))
++                # Selector inputs are detached by contract; chunked inference
++                # projection keeps selector gradients while avoiding a retained
++                # full-vocabulary logits graph.
++                with torch.no_grad():
++                    logits = F.linear(
++                        active_hidden[start:end], lm_head_weight
++                    )
++                    top_k_chunk = min(selector.top_k, logits.shape[-1])
++                    unary, candidates = torch.topk(
++                        logits, top_k_chunk, dim=-1, sorted=False
++                    )
++                scores = selector.pair_scores(
++                    selector_hidden[start:end],
++                    unary.float(),
++                    candidates,
++                    predecessor_ids[start:end],
++                )
++                target_hits = candidates == active_targets[start:end].unsqueeze(-1)
++                learnable = target_hits.any(dim=-1)
++                row_targets = torch.argmax(target_hits.int(), dim=-1)
++                per_row = F.cross_entropy(scores, row_targets, reduction="none")
++                finite = torch.isfinite(per_row)
++                score_parts.append(
++                    torch.where(finite, per_row, torch.zeros_like(per_row))
++                )
++                unary_parts.append(unary)
++                scores_parts.append(scores)
++                target_parts.append(row_targets)
++                learnable_parts.append(learnable)
++                finite_parts.append(finite)
++            per_row = torch.cat(score_parts)
++            unary = torch.cat(unary_parts)
++            scores = torch.cat(scores_parts)
++            row_targets = torch.cat(target_parts)
++            learnable = torch.cat(learnable_parts)
++            finite = torch.cat(finite_parts)
++        else:
++            top_k = min(selector.top_k, active_logits.shape[-1])
++            unary, candidates = torch.topk(
++                active_logits.detach(), top_k, dim=-1, sorted=False
++            )
++            scores = selector.pair_scores(
++                selector_hidden, unary.float(), candidates, predecessor_ids
++            )
++            target_hits = candidates == active_targets.unsqueeze(-1)
++            learnable = target_hits.any(dim=-1)
++            row_targets = torch.argmax(target_hits.int(), dim=-1)
++            per_row = F.cross_entropy(scores, row_targets, reduction="none")
++            finite = torch.isfinite(per_row)
++            per_row = torch.where(finite, per_row, torch.zeros_like(per_row))
+         row_weights = (
+             active_weights.float()
+             * learnable.to(torch.float32)
+diff --git a/verl_speco/backends/dflash_trainer_backend.py b/verl_speco/backends/dflash_trainer_backend.py
+index a27fa77..b318655 100644
+--- a/verl_speco/backends/dflash_trainer_backend.py
++++ b/verl_speco/backends/dflash_trainer_backend.py
+@@ -464,6 +464,7 @@ class DFlashTrainingModel(nn.Module):
+         active_logits: torch.Tensor | None,
+         active_targets: torch.Tensor,
+         active_weights: torch.Tensor,
++        lm_head_weight: torch.Tensor,
+         loss_scale: torch.Tensor | None,
+     ) -> tuple[torch.Tensor | None, dict[str, torch.Tensor]]:
+         """Extra loss term contributed by a DFlash variant's own head.
+@@ -1138,6 +1139,7 @@ class DFlashTrainingModel(nn.Module):
+                 active_logits=active_logits,
+                 active_targets=active_targets,
+                 active_weights=active_weights,
++                lm_head_weight=lm_head_weight,
+                 loss_scale=preselected_selector_scale,
+             )
+             if auxiliary_loss is not None:
+diff --git a/verl_speco/backends/domino_trainer_backend.py b/verl_speco/backends/domino_trainer_backend.py
+index 9e64f1c..50bf8d1 100644
+--- a/verl_speco/backends/domino_trainer_backend.py
++++ b/verl_speco/backends/domino_trainer_backend.py
+@@ -86,9 +86,6 @@ class DominoTrainingModel(DFlashTrainingModel):
+         pure_draft_prefix_len: int = 1,
+         lambda_base_start: float = 1.0,
+         lambda_base_decay_steps: int = 2000,
+-        loss_recompute: bool = False,
+-        loss_chunk_size: int = 0,
+-        loss_recompute_min_rows: int = 1792,
+     ):
+         super().__init__(
+             draft_model=draft_model,
+@@ -99,9 +96,6 @@ class DominoTrainingModel(DFlashTrainingModel):
+             front_position_count=0,
+             loss_mode="full_vocab",
+             sampled_ce_negatives=0,
+-            loss_recompute=loss_recompute,
+-            loss_chunk_size=loss_chunk_size,
+-            loss_recompute_min_rows=loss_recompute_min_rows,
+         )
+         if getattr(draft_model, "projector_type", None) != "domino":
+             raise ValueError(
+@@ -668,11 +662,6 @@ class DominoTrainerBackend(DFlashTrainerBackend):
+             )
+         return DominoTrainingModel(
+             draft_model=draft_model,
+-            loss_recompute=bool(training_cfg.get("loss_recompute", False)),
+-            loss_chunk_size=int(training_cfg.get("loss_chunk_size", 0)),
+-            loss_recompute_min_rows=int(
+-                training_cfg.get("loss_recompute_min_rows", 1792)
+-            ),
+             block_size=int(
+                 training_cfg.get(
+                     "domino_block_size", getattr(drafter_config, "block_size", 16)
+-- 
+2.34.1
+

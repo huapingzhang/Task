@@ -1,0 +1,40 @@
+From b2ea94c150ddc4d911645deb8bed4a6d93021908 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Fri, 4 Dec 2026 14:13:12 +0000
+Subject: [PATCH] test(dspark): record per-step training memory
+
+Reset allocator peak at the start of each optimizer step and emit the existing opt-in memory diagnostics after the step. This exposes peak training memory without changing forward or optimizer behavior.
+
+Assisted-by: Codex
+---
+ verl_speco/trainer/base_trainer.py | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/verl_speco/trainer/base_trainer.py b/verl_speco/trainer/base_trainer.py
+index de40de2..0ae7b9e 100644
+--- a/verl_speco/trainer/base_trainer.py
++++ b/verl_speco/trainer/base_trainer.py
+@@ -7871,6 +7871,12 @@ class DrafterBaseTrainer:
+         allow_zero_accumulation = batch.get("_speco_allow_zero_accumulation") is True
+         if accumulation_index == 0:
+             self.optimizer.zero_grad(set_to_none=True)
++            if _env_flag_enabled("VERL_DRAFTER_MEMORY_DIAGNOSTICS"):
++                reset_peak = getattr(
++                    self.device_module, "reset_peak_memory_stats", None
++                )
++                if callable(reset_peak):
++                    reset_peak()
+             self._current_accumulation_valid_tokens = 0.0
+             self._current_accumulation_vloss_sum = 0.0
+             self._current_accumulation_ploss_sum = 0.0
+@@ -8061,6 +8067,7 @@ class DrafterBaseTrainer:
+         self.optimizer_steps_total += 1
+         self._last_optimizer_valid_tokens = int(self._current_accumulation_valid_tokens)
+         self.optimizer.zero_grad(set_to_none=True)
++        self._log_training_memory("optimizer_step")
+         self.record_training_timing(
+             "timing_s/drafter_optimizer", training_stage_clock(self) - optimizer_ts
+         )
+-- 
+2.34.1
+
