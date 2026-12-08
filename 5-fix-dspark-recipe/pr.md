@@ -1,92 +1,93 @@
-# [BugFix][Standalone] Sync optimizer-active DSpark loss recipe into checkpoint metadata
+# [BugFix][Standalone] Persist the active DSpark-family loss recipe in checkpoints
+
+Fixes #197
 
 ## What this PR does / why we need it
 
-Standalone DSpark training can override the loss recipe through the launcher
-(`dspark_l1_loss_alpha`, `dspark_loss_decay_gamma`, `dspark_ce_loss_alpha`).
-The backend applies those values to `DSparkTrainingModel`, but the exported
-checkpoint metadata is built from the serialized/source config. The exporter
-only fills missing aliases, so `config.json` (top level and nested
-`dspark_config`) and `speco_training_config.json` can keep the pre-training
-recipe.
+Standalone DSpark training applies launcher overrides to the live training
+model. When starting from an existing drafter checkpoint, exported metadata
+could retain stale loss coefficients from the source checkpoint.
 
-Example from the reproduction on `bad93cf`: the wrapper trains with
-`l1_loss_alpha=0.45`, `loss_decay_gamma=4.0`, while all exported fields still
-say `0.9` / `7.0`.
+This change now:
 
-This PR:
+- resolves the live recipe through direct access, `module`, `_orig_mod`,
+  `draft_model`, and nested combinations;
+- requires a complete recipe, ignores partial values, rejects conflicting
+  wrappers, and clearly warns when source metadata must be retained;
+- covers DSpark, DSV4-DSpark, Domino, and DFlash2 according to the fields each
+  backend actually exports, including direct `save_pretrained()` exports;
+- updates the top level, backend-specific nested object, and compatible
+  `dflash_config` entries consistently;
+- resolves the recipe before constructing the draft config, covering both
+  standalone finalization and direct `save_pretrained()` export paths;
+- preserves unrelated source metadata.
 
-- reads the optimizer-active recipe from the training wrapper, unwrapping
-  ordinary containers and handling the in-place wrapper mutation from FSDP2;
-- overwrites the recipe in the training sidecar, the runtime config top level,
-  and the nested DSpark variant child;
-- leaves non-DSpark backends untouched.
+## Review feedback addressed
 
-Base revision: `bad93cf865255f8f8f34ae6bf869cf46d2ae64c1` (current `main`).
-Patch file: `fix.patch` (`git apply --check` passes).
+- Added `_orig_mod`, nested wrapper, cyclic-container, partial-recipe, and
+  conflicting-recipe coverage.
+- No longer silently falls back for a DSpark-family live recipe that cannot be
+  resolved; export logs a warning that source metadata is being retained.
+- Domino/DFlash2 `loss_decay_gamma` now follows the live training model in both
+  standalone checkpoint finalization and direct `build_model()` exports.
+- Nested `dflash_config` and variant metadata are kept consistent.
+- Fixed the underlying `DSparkConfig.to_dict()` stale-source behavior.
+- Added coverage for a missing source config and direct `save_pretrained()`.
+- Synchronized an existing `dflash_config` in the sidecar before it is written,
+  covering the case where DSpark source metadata already contains L1/CE values.
+- Added a direct-export regression for both Domino and DFlash2 that calls
+  `build_model()` followed by `save_pretrained()`.
 
 ## Duplicate-work check
 
-Searched issues and PRs in `verl-project/verl-SpeCo` for `dspark_config`,
-`l1_loss_alpha`, `loss_decay_gamma`, `checkpoint recipe`, and `dspark`:
-
-- No open or closed issue/PR matches this fix.
-- #82 ("export eagle_aux verbatim, shift DFlash target aliases") changes the
-  same exporter but only handles layer aliases; it does not touch the loss
-  recipe.
-- #174 (fused chunked vocab loss) and #107 (SGLang DSpark support) are
-  unrelated.
+This updates the existing #198 rather than opening a second implementation.
+No other open PR in `verl-project/verl-SpeCo` implements the same checkpoint
+recipe synchronization.
 
 ## Does this PR introduce a user-facing change?
 
-It changes checkpoint metadata: exported DSpark configs now report the recipe
-that was actually used by the optimizer. Weights, training numerics, serving
-behavior, and non-DSpark checkpoints are unchanged.
+Exported standalone and direct `save_pretrained()` checkpoint metadata now
+report the loss coefficients used by the active training run for DSpark,
+DSV4-DSpark, Domino, and DFlash2. When the live recipe cannot be resolved,
+standalone export explicitly warns that source metadata was retained.
 
 ## How was this patch tested?
 
 ```bash
-PYTHONPATH="$PWD" python -m pytest -q tests/unit/test_draft_training_loop.py
-# 155 passed
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+  python -m pytest -q tests/unit/test_draft_training_loop.py
+# 186 passed
+
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+  python -m pytest -q \
+  tests/integration/test_dspark_trainer_backend.py \
+  tests/integration/test_dsv4_dspark_trainer_backend.py
+# 170 passed
+
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+  python -m pytest -q \
+  tests/integration/test_domino_backend_contract.py \
+  tests/integration/test_dflash2_backend_contract.py
+# 58 passed
 ```
+
+Also passed:
 
 ```bash
-PYTHONPATH="$PWD" python -m pytest -q tests/unit/test_draft_training_loop.py \
-  -k standalone_dspark_checkpoint
-# 8 passed
+ruff check <changed implementation files>
+ruff format --check <changed implementation files>
+python -m py_compile <changed files>
+git diff --check
 ```
 
-New regression:
-`test_standalone_dspark_checkpoint_overwrites_stale_source_recipe`.
-
-- Source and freshly saved training configs both carry `0.9/7.0`.
-- The trainer wrapper carries `0.45/4.0`.
-- The test asserts that runtime top level, runtime nested `dspark_config`, the
-  training sidecar top level, and the sidecar nested `dspark_config` all report
-  `0.45/0.1/4.0`.
-- On `bad93cf` (production change reverted, test kept) the new test fails with
-  the stale `0.9/7.0` values; with the patch it passes.
-
-Existing cases still pass: plain wrapper, FSDP2-mutated wrapper, and source
-config preservation.
-
-`git apply --check fix.patch` passes on `bad93cf`.
-
-## Notes / scope
-
-- The recipe is read from the live training wrapper because that is what the
-  optimizer actually uses. The serialized config can legitimately differ when
-  resuming from an older checkpoint.
-- `DSparkConfig.to_dict()` still merges `_source_checkpoint_config` over the
-  flat config. This PR fixes the standalone exporter rather than changing the
-  shared config serialization semantics; the exporter now writes the active
-  recipe after that merge.
-- Only `dspark` / `dsv4_dspark` are touched. Domino/DFlash/DFlash2 keep their
-  existing metadata behavior.
+The patch was applied to a clean detached worktree at PR head `075ceaf`; all
+targeted patch-application and regression tests passed again. The 186-test
+full file run was completed before the final two-review fixes; after those
+fixes, all 34 affected standalone cases, all 170 DSpark/DSV4 tests, and all 58
+Domino/DFlash2 contract tests passed.
 
 ## AI assistance
 
-AI assistance was used to trace the config/export path, write the patch and
-regression tests, and draft this description. The human submitter must review
-every changed line, run the commands above, and be able to defend the change
-end-to-end before opening the PR.
+AI assistance was used to implement the review fixes, extend tests, and prepare
+this patch. The human submitter must review every changed line and run the
+relevant tests before updating the PR.
