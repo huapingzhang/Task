@@ -1,0 +1,380 @@
+diff --git a/tests/integration/test_dspark_trainer_backend.py b/tests/integration/test_dspark_trainer_backend.py
+index 1686b27..efe028d 100644
+--- a/tests/integration/test_dspark_trainer_backend.py
++++ b/tests/integration/test_dspark_trainer_backend.py
+@@ -2536,3 +2536,20 @@ def test_disabled_vat_does_not_overflow_fp16_hidden_sum(model_type):
+             target_last_hidden_states=torch.zeros(1, 6, 8).half())
+     assert torch.isfinite(loss)
+     loss.backward()
++
++
++def test_token_budget_batch_keeps_all_samples_instead_of_resampling():
++    """The budget loader already selected samples by padded token capacity."""
++    trainer = _label_packing_trainer()
++    trainer.batch_size = 1
++    samples = [_feature_sample(4, 4) for _ in range(3)]
++    for index, sample in enumerate(samples):
++        sample.input_ids[0] = index + 1
++
++    batch = trainer.prepare_training_batch_from_samples(
++        samples, step=0, use_all_samples=True
++    )
++
++    assert batch is not None
++    assert int(batch["_speco_sample_count"]) == 3
++    assert len(batch["_speco_sample_ids"]) == 3
+diff --git a/tests/unit/test_draft_feature_loader_filters.py b/tests/unit/test_draft_feature_loader_filters.py
+index bf385e8..b25decb 100644
+--- a/tests/unit/test_draft_feature_loader_filters.py
++++ b/tests/unit/test_draft_feature_loader_filters.py
+@@ -29,6 +29,7 @@ from verl_speco.trainer.draft_dataset import (  # noqa: E402
+     validate_draft_sample,
+ )
+ from verl_speco.trainer.feature_store import DraftFeatureSample  # noqa: E402
++from verl_speco.trainer.feature_store import DraftReplaySample  # noqa: E402
+ 
+ 
+ def _sample(*, input_ids_len=4, mask=None, hidden=None):
+@@ -192,3 +193,70 @@ def test_loader_errors_when_an_epoch_has_no_usable_samples() -> None:
+     with pytest.raises(RuntimeError, match="produced no usable samples"):
+         list(loader)
+ 
++def test_loader_groups_samples_by_padded_token_budget() -> None:
++    store = _FakeStore(
++        {
++            "a": _sample(input_ids_len=3),
++            "b": _sample(input_ids_len=5),
++            "c": _sample(input_ids_len=7),
++            "d": _sample(input_ids_len=2),
++        }
++    )
++    loader = DraftFeatureDataLoader(
++        store,
++        DraftFeatureDataLoaderConfig(
++            batch_size=1,
++            shuffle=False,
++            repeat=False,
++            token_budget=10,
++            token_block_size=2,
++        ),
++    )
++
++    batches = list(loader)
++    assert [[sample.input_ids.numel() for sample in batch] for batch in batches] == [
++        [3, 5],
++        [7, 2],
++    ]
++
++
++def test_loader_rejects_sample_over_token_budget() -> None:
++    loader = DraftFeatureDataLoader(
++        _FakeStore({"a": _sample(input_ids_len=9)}),
++        DraftFeatureDataLoaderConfig(
++            batch_size=1,
++            shuffle=False,
++            repeat=False,
++            token_budget=8,
++            token_block_size=2,
++        ),
++    )
++
++    with pytest.raises(ValueError, match="exceeds the per-rank packed token budget"):
++        list(loader)
++
++
++def test_token_budget_uses_materialized_feature_window_not_full_input() -> None:
++    replay = DraftReplaySample(
++        input_ids=torch.arange(100, dtype=torch.long),
++        loss_mask=torch.cat([torch.zeros(20), torch.ones(80)]),
++        attention_mask=torch.ones(100, dtype=torch.bool),
++        position_ids=torch.arange(100, dtype=torch.long),
++        feature_positions=torch.arange(20, 28, dtype=torch.long),
++        draft_position_ids=torch.arange(21, 29, dtype=torch.long),
++        metadata={"sequence_length": 8},
++    )
++    loader = DraftFeatureDataLoader(
++        _FakeStore({"a": replay}),
++        DraftFeatureDataLoaderConfig(
++            batch_size=1,
++            shuffle=False,
++            repeat=False,
++            token_budget=8,
++            token_block_size=8,
++        ),
++    )
++
++    batches = list(loader)
++    assert len(batches) == 1
++    assert batches[0] == [replay]
+diff --git a/verl_speco/config/speco_base.yaml b/verl_speco/config/speco_base.yaml
+index b86ced5..694d5ab 100644
+--- a/verl_speco/config/speco_base.yaml
++++ b/verl_speco/config/speco_base.yaml
+@@ -654,6 +654,11 @@ actor_rollout_ref:
+           type: torch_shard
+           path: null
+           max_samples_per_shard: 1024
++          # Zero preserves fixed-sample batches. A positive value groups a
++          # shuffled rank slice by padded token budget and disables the
++          # trainer's second sample-count sampling pass.
++          token_budget: 0
++          token_block_size: 1
+           flush_interval_steps: 1
+           shuffle: true
+           repeat: true
+diff --git a/verl_speco/trainer/base_trainer.py b/verl_speco/trainer/base_trainer.py
+index de40de2..cf8c65d 100644
+--- a/verl_speco/trainer/base_trainer.py
++++ b/verl_speco/trainer/base_trainer.py
+@@ -5685,6 +5685,7 @@ class DrafterBaseTrainer:
+         *,
+         min_sample_step: Optional[int] = None,
+         max_sample_step: Optional[int] = None,
++        use_all_samples: bool = False,
+     ) -> Optional[dict[str, torch.Tensor]]:
+         """Prepare a batch for training using Ulysses SP to remove padding.
+ 
+@@ -5791,7 +5792,12 @@ class DrafterBaseTrainer:
+                 min_sample_step=min_sample_step,
+                 max_sample_step=max_sample_step,
+             )
+-            if len(current_step_data) < effective_batch_size:
++            if use_all_samples:
++                # A token-budget loader has already selected every sample that
++                # fits in this rank's packed row. Sampling again by sample count
++                # silently discards valid samples from that row.
++                items = current_step_data
++            elif len(current_step_data) < effective_batch_size:
+                 if len(current_step_data) >= min_items_for_batch:
+                     items = current_step_data
+                 else:
+@@ -7393,6 +7399,7 @@ class DrafterBaseTrainer:
+         samples: list[DraftFeatureSample | dict[str, Any]],
+         *,
+         step: Optional[int] = None,
++        use_all_samples: bool = False,
+     ) -> Optional[dict[str, torch.Tensor]]:
+         """Prepare a training batch directly from standalone feature samples."""
+         current_step = int(self.current_rl_step if step is None else step)
+@@ -7426,7 +7433,9 @@ class DrafterBaseTrainer:
+                 item["step"] = current_step
+                 self.collected_data.append(item)
+             with self._ulysses_group_context():
+-                return self._prepare_training_batch()
++                return self._prepare_training_batch(
++                    use_all_samples=bool(use_all_samples)
++                )
+         finally:
+             self.collected_data = previous_collected_data
+             self.current_rl_step = previous_current_step
+diff --git a/verl_speco/trainer/draft_dataset.py b/verl_speco/trainer/draft_dataset.py
+index 1e559bf..be7b3f9 100644
+--- a/verl_speco/trainer/draft_dataset.py
++++ b/verl_speco/trainer/draft_dataset.py
+@@ -118,6 +118,11 @@ class DraftFeatureDataLoaderConfig:
+     shuffle: bool = True
+     seed: int = 0
+     repeat: bool = True
++    # A positive ``token_budget`` changes batching from a fixed sample count to
++    # one packed row per rank under the padded-token budget. Zero preserves the
++    # historical behavior.
++    token_budget: int = 0
++    token_block_size: int = 1
+     min_sample_step: int | None = None
+     max_sample_step: int | None = None
+     group_by_length: bool = False
+@@ -172,6 +177,10 @@ class DraftFeatureDataLoader:
+             raise ValueError("start_epoch must be >= 0")
+         if int(config.skip_batches) < 0:
+             raise ValueError("skip_batches must be >= 0")
++        if int(config.token_budget) < 0:
++            raise ValueError("token_budget must be >= 0")
++        if int(config.token_block_size) <= 0:
++            raise ValueError("token_block_size must be > 0")
+         self.filter_stats = {
+             "kept": 0,
+             "read_errors": 0,
+@@ -367,9 +376,15 @@ class DraftFeatureDataLoader:
+ 
+     @staticmethod
+     def _sample_seq_length(sample: DraftStoredSample) -> int:
+-        """Prefer the recorded seq_len; fall back to materialized input_ids."""
++        """Return the materialized feature-window length for token packing.
++
++        Token replay rows retain the full prompt and response in ``input_ids``
++        while training consumes only the selected feature window. Using the
++        source sequence length would falsely classify valid windows as over
++        budget.
++        """
+         metadata = getattr(sample, "metadata", None) or {}
+-        for key in ("seq_len", "seq_length", "num_tokens"):
++        for key in ("sequence_length", "seq_len", "seq_length", "num_tokens"):
+             value = metadata.get(key)
+             if value is None:
+                 continue
+@@ -377,6 +392,11 @@ class DraftFeatureDataLoader:
+                 return int(value)
+             except (TypeError, ValueError):
+                 continue
++        feature_positions = getattr(sample, "feature_positions", None)
++        if hasattr(feature_positions, "numel"):
++            length = int(feature_positions.numel())
++            if length > 0:
++                return length
+         input_ids = getattr(sample, "input_ids", None)
+         if input_ids is None:
+             return 0
+@@ -406,6 +426,57 @@ class DraftFeatureDataLoader:
+             grouped.extend(sorted(chunk, key=self._sample_seq_length))
+         return grouped
+ 
++    def _aligned_token_length(self, sample: DraftStoredSample) -> int:
++        length = max(int(self._sample_seq_length(sample)), 1)
++        block_size = max(int(self.config.token_block_size), 1)
++        return ((length + block_size - 1) // block_size) * block_size
++
++    def _token_budget_batches(
++        self, samples: list[DraftStoredSample]
++    ) -> list[list[DraftStoredSample]]:
++        """Group a shuffled rank slice into padded <= budget token rows."""
++        budget = int(self.config.token_budget)
++        if budget <= 0:
++            return []
++        batches: list[list[DraftStoredSample]] = []
++        current: list[DraftStoredSample] = []
++        used = 0
++        for sample in samples:
++            length = self._aligned_token_length(sample)
++            if length > budget:
++                raise ValueError(
++                    "Feature sample exceeds the per-rank packed token budget: "
++                    f"aligned_length={length}, token_budget={budget}. "
++                    "Reduce feature_store.max_seq_len or use a larger budget."
++                )
++            if current and used + length > budget:
++                batches.append(current)
++                current = []
++                used = 0
++            current.append(sample)
++            used += length
++        if current:
++            batches.append(current)
++        return batches
++
++    def _synchronize_batch_count(
++        self, batches: list[list[DraftStoredSample]]
++    ) -> list[list[DraftStoredSample]]:
++        """Truncate rank-local batches to a common count for FSDP collectives."""
++        if int(self.config.world_size) <= 1:
++            return batches
++        try:
++            import torch.distributed as dist
++        except ImportError:  # pragma: no cover - torch always ships distributed
++            return batches
++        if not (dist.is_available() and dist.is_initialized()):
++            return batches
++        count = torch.tensor(
++            [len(batches)], dtype=torch.long, device=_collective_device()
++        )
++        dist.all_reduce(count, op=dist.ReduceOp.MIN)
++        return batches[: int(count.item())]
++
+     def __iter__(self) -> Iterator[list[DraftStoredSample]]:
+         epoch = int(self.config.start_epoch)
+         while True:
+@@ -507,33 +578,52 @@ class DraftFeatureDataLoader:
+                     "read-side filters"
+                 )
+             rank_samples = self._maybe_group_by_length(rank_samples)
+-            batch: list[DraftStoredSample] = []
+             batch_index = 0
+             skip_remaining = skip_batches
+-            for sample in rank_samples:
+-                batch.append(sample)
+-                if len(batch) >= int(self.config.batch_size):
++            if int(self.config.token_budget) > 0:
++                rank_batches = self._token_budget_batches(rank_samples)
++                rank_batches = self._synchronize_batch_count(rank_batches)
++                if not rank_batches:
++                    raise RuntimeError(
++                        f"DraftFeatureDataLoader epoch={epoch} rank={rank} produced no "
++                        "token-budget batches"
++                    )
++                for batch in rank_batches:
+                     batch_index += 1
+                     if skip_remaining > 0:
+                         skip_remaining -= 1
+-                        batch = []
+                         continue
+                     self._data_progress = {
+                         "epoch": epoch,
+                         "batch_index": batch_index,
+                     }
+                     yield batch
+-                    batch = []
+-            if batch:
+-                batch_index += 1
+-                if skip_remaining > 0:
+-                    skip_remaining -= 1
+-                else:
+-                    self._data_progress = {
+-                        "epoch": epoch,
+-                        "batch_index": batch_index,
+-                    }
+-                    yield batch
++            else:
++                batch: list[DraftStoredSample] = []
++                for sample in rank_samples:
++                    batch.append(sample)
++                    if len(batch) >= int(self.config.batch_size):
++                        batch_index += 1
++                        if skip_remaining > 0:
++                            skip_remaining -= 1
++                            batch = []
++                            continue
++                        self._data_progress = {
++                            "epoch": epoch,
++                            "batch_index": batch_index,
++                        }
++                        yield batch
++                        batch = []
++                if batch:
++                    batch_index += 1
++                    if skip_remaining > 0:
++                        skip_remaining -= 1
++                    else:
++                        self._data_progress = {
++                            "epoch": epoch,
++                            "batch_index": batch_index,
++                        }
++                        yield batch
+             if skip_remaining > 0:
+                 raise ValueError(
+                     "DraftFeatureDataLoader resume cursor "
+diff --git a/verl_speco/trainer/draft_training_loop.py b/verl_speco/trainer/draft_training_loop.py
+index 35749e5..da17a02 100644
+--- a/verl_speco/trainer/draft_training_loop.py
++++ b/verl_speco/trainer/draft_training_loop.py
+@@ -1854,6 +1854,9 @@ async def _run_standalone_draft_training_async(
+                 batch = trainer.prepare_training_batch_from_samples(
+                     cast(list[Any], samples),
+                     step=optimizer_step,
++                    use_all_samples=(
++                        config_int(feature_store_cfg, "token_budget", 0) > 0
++                    ),
+                 )
+                 batch_prepare_seconds = time.perf_counter() - batch_prepare_started
+             has_batch = batch is not None
+@@ -3296,6 +3299,12 @@ def _standalone_loader_config(
+         "shuffle": bool(feature_store_cfg.get("shuffle", True)),
+         "repeat": bool(feature_store_cfg.get("repeat", True)),
+         "seed": int(training_cfg.get("seed", 0) or 0),
++        "token_budget": config_int(feature_store_cfg, "token_budget", 0),
++        "token_block_size": config_int(
++            feature_store_cfg,
++            "token_block_size",
++            int(training_cfg.get("block_size_per_gpu", 1) or 1),
++        ),
+         "min_sample_step": _optional_int(feature_store_cfg.get("min_sample_step")),
+         "max_sample_step": _optional_int(feature_store_cfg.get("max_sample_step")),
+         "group_by_length": bool(training_cfg.get("group_by_length", False)),
