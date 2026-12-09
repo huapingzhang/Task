@@ -1,7 +1,12 @@
 # Final test results
 
-Current-state NPU 6/7 revalidation and its environment limitation are recorded
-in [current-revalidation.md](current-revalidation.md).
+Current-state NPU 6/7 revalidation is recorded in
+[current-revalidation.md](current-revalidation.md).
+
+The standard `omegaconf`/`hydra-core` dependencies were subsequently installed
+through the configured proxy. Standard test collection now succeeds without a
+shim. Current NPU revalidation is `46 passed, 11 deselected` for the canonical
+sanitizer selection and `57 passed` for the full test module.
 
 ## Targeted NPU sanitizer suite
 

@@ -34,16 +34,31 @@ unchanged. Result: PASS.
 
 The sanitizer implementation was also exercised through
 `tests/unit/test_step_overhead.py`: all `57` cases passed, including the
-canonical targeted selection (`46 passed, 11 deselected`).
+canonical targeted selection (`46 passed, 11 deselected`). Both results were
+rerun after the real dependencies were installed.
 
-## Environment limitation
+## Standard dependency and regression revalidation
 
-The current shell's standard collection path requires the declared
-`omegaconf`/`hydra-core` dependencies. They are not installed in the available
-Python environment, and both public and internal package indexes were
-unreachable during revalidation. The focused test above used a temporary,
-in-memory compatibility shim for imports unrelated to the sanitizer; no shim
-or test helper was added to the patch.
+`omegaconf==2.3.0`, `hydra-core==1.3.2`, and their
+`antlr4-python3-runtime==4.9.3` dependency were installed from PyPI through
+the configured Huawei HTTP proxy. The imports and `OmegaConf.open_dict` were
+then checked directly. The standard pytest collection path ran without shims.
+
+The canonical targeted selection passed `46 passed, 11 deselected`. The
+complete `test_step_overhead.py` passed `57 passed`.
+
+The combined relevant regression produced `140 passed, 2 skipped, 2 failed`.
+The two failures are
+`test_dspark_forward_selects_target_positions_before_norm[False/True]`.
+They reproduce after reversing the sanitizer patch and restoring the clean
+`verl-SpeCo@199729ad` tree, so they are pre-existing test-harness drift. The
+harness AST-extracts `DSparkTrainingModel.forward` but does not provide the
+now-required `_deterministic_anchor_seed` import. They are unrelated to this
+patch.
+
+`tests/unit/test_standalone_batch_prepare.py` passes `40 passed, 1 skipped`.
+`tests/unit/test_standalone_final_norm.py` passes `41 passed, 1 skipped` with
+only the two pre-existing failing cases deselected.
 
 FP64 on NPU reaches the unchanged legacy `torch.nan_to_num` before the dtype
 gate, where the current torch_npu backend rejects `DT_DOUBLE`. This is
