@@ -185,20 +185,18 @@ dependency environment.
 
 ## Duplicate-work check
 
-The last successful open-PR audit was on 2026-12-04. It inspected all 21 then-open
-PRs and found no implementation of this DSpark projector-input reuse.
+A live GitHub audit on 2026-12-09 found 33 open PRs and no open implementation
+of this DSpark context-projector input reuse.
 
-[#173](https://github.com/verl-project/verl-SpeCo/issues/173) tracks DSpark
-backbone/NPU work, not this redundant `split -> cat` input boundary.
-The 2026-12-04 audit recorded
-[#162](https://github.com/verl-project/verl-SpeCo/pull/162) as limited to
-`extract_context_feature` in a separate candidate-lattice backend, not this
-DSpark training input path. Its current title and contents could not be
-refreshed here. This patch changes no candidate generation, attention,
-backbone kernels, or losses; it only accepts the batch's already concatenated
-context features and retains the list contract.
+[#173](https://github.com/verl-project/verl-SpeCo/issues/173) proposes fused
+chunked vocabulary loss, DDP communication savings, and NPU backbone operator
+fusion. It does not remove the redundant context-feature `split -> cat`.
 
-The current container cannot reach GitHub, so an immediate live recheck of open
-PRs was not possible on 2026-12-09. The human submitter must repeat the
-open-PR and issue searches from the contribution guide immediately before
-submission.
+[#162](https://github.com/verl-project/verl-SpeCo/pull/162) adds a GLM-5.3 MLA
+draft attention backbone. This patch does not change attention topology,
+candidate generation, backbone kernels, losses, or checkpoint architecture. It
+only accepts the batch's already concatenated context features and retains the
+existing list contract.
+
+The human submitter should still repeat the contribution-guide open-PR and
+issue searches immediately before submission, because the open set can change.

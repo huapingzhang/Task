@@ -11,9 +11,11 @@
 - [x] 附上 Ascend benchmark 脚本或命令、基线 commit、设备及软件版本、batch 与输入形状、输入和权重 dtype、预热和同步设置、额外峰值的采样口径，以及 A/B 原始日志或 profiler 摘要。
 - [x] 按现有审计记录写明本改动与 [#173](https://github.com/verl-project/verl-SpeCo/issues/173) 和 [#162](https://github.com/verl-project/verl-SpeCo/pull/162) 的区别。保留 AI 协助披露，由提交者审阅变更并确认测试结果。
 
-记录日期为 2026-12-04。上游开放 PR 的最新实时复查受当前容器无法访问
-GitHub 限制，因此 #162 的当前标题与内容尚未刷新；提交者必须在提交前按贡献指南
-重跑开放 PR／Issue 搜索。
+2026-12-09 已通过环境配置的公司代理实时复查 GitHub：#162 是 GLM-5.3 MLA
+draft attention backbone，#173 是融合词表 loss、DDP 通信和 NPU backbone
+算子优化；两者都不处理这里重复的 context-feature `split -> cat`。当时共有
+33 个开放 PR，未发现本项重叠实现。提交者仍应在提交前按贡献指南再跑一次搜索，
+因为开放 PR 集合会变化。
 
 ## 何时需要重跑实验
 
