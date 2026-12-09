@@ -5,6 +5,7 @@
 - Final patch: [patches/hidden-state-sanitization.patch](patches/hidden-state-sanitization.patch)
 - Branch-hit evidence: [evidence/branch-hit.md](evidence/branch-hit.md)
 - Test evidence: [evidence/test-results.md](evidence/test-results.md)
+- Current NPU revalidation: [evidence/current-revalidation.md](evidence/current-revalidation.md)
 
 Patch SHA-256:
 `179c96a76f637e0e840d046132bcbf3fde191afe148fd5c3e7ecaecd209233c6`

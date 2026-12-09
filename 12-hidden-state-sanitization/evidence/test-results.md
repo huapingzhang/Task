@@ -1,5 +1,8 @@
 # Final test results
 
+Current-state NPU 6/7 revalidation and its environment limitation are recorded
+in [current-revalidation.md](current-revalidation.md).
+
 ## Targeted NPU sanitizer suite
 
 ```text
@@ -8,7 +11,7 @@ ASCEND_RT_VISIBLE_DEVICES=4,5 python -m pytest -q \
   -k 'hidden_row_sanitization or large_tensor_sanitization or nan_bit_patterns' \
   --disable-warnings
 
-46 passed, 15 deselected
+46 passed, 11 deselected
 ```
 
 ## Relevant regression

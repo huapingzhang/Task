@@ -1,4 +1,4 @@
-# [trainer] fix: reduce hidden-state sanitization temporary memory
+# [trainer] perf: reduce peak temporary memory in hidden-state sanitization
 
 ### What does this PR do?
 
@@ -64,7 +64,7 @@ ASCEND_RT_VISIBLE_DEVICES=4,5 python -m pytest -q \
   tests/unit/test_step_overhead.py \
   -k 'hidden_row_sanitization or large_tensor_sanitization or nan_bit_patterns' \
   --disable-warnings
-# 46 passed, 15 deselected
+# 46 passed, 11 deselected
 
 python -m pytest -q \
   tests/unit/test_step_overhead.py \
