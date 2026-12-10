@@ -1,0 +1,105 @@
+From 049b0c116e3aadae9b5f23708bcd68c3047230b8 Mon Sep 17 00:00:00 2001
+From: zhanghuaping <zhanghuaping2@huawei.com>
+Date: Thu, 10 Dec 2026 10:41:31 +0000
+Subject: [PATCH] fix(trainer): avoid hidden-state sanitizer flatten copy
+
+Reduce the feature dimensions directly for non-contiguous sanitized buffers with multiple feature dimensions. This avoids a full-sized copy when those dimensions cannot be flattened as a view. Keep aminmax for contiguous buffers and 3-D inputs.
+
+Exercise the optimized path above the element-count threshold and verify that flattening the feature-transposed CPU buffer allocates separate storage.
+---
+ tests/unit/test_step_overhead.py   | 38 ++++++++++++++++++++++++++++--
+ verl_speco/trainer/base_trainer.py | 14 ++++++++---
+ 2 files changed, 47 insertions(+), 5 deletions(-)
+
+diff --git a/tests/unit/test_step_overhead.py b/tests/unit/test_step_overhead.py
+index 56096b9..2b6c84e 100644
+--- a/tests/unit/test_step_overhead.py
++++ b/tests/unit/test_step_overhead.py
+@@ -224,7 +224,9 @@ def test_hidden_row_sanitization_matches_legacy_for_layouts_and_thresholds(
+ 
+ 
+ @pytest.mark.parametrize("device", ["cpu", "npu"])
+-def test_hidden_row_sanitization_bf16_production_width_and_strided(device):
++def test_hidden_row_sanitization_bf16_production_width_noncontiguous(
++    device, monkeypatch
++):
+     if device == "npu":
+         pytest.importorskip("torch_npu")
+         if not torch.npu.is_available():
+@@ -232,8 +234,10 @@ def test_hidden_row_sanitization_bf16_production_width_and_strided(device):
+     trainer, _ = _trainer()
+     trainer.rank = 0
+     features = torch.ones(
+-        (1, 7, 6, 4096), device=device, dtype=torch.bfloat16
++        (1, 513, 6, 4096), device=device, dtype=torch.bfloat16
+     ).transpose(-1, -2)
++    assert features.numel() > 8 * 1024 * 1024
++    assert features.dim() > 3 and not features.is_contiguous()
+     features[0, 0, 0, 0] = float("nan")
+     features[0, 1, 2, 0] = float("inf")
+     features[0, 2, 4, 0] = -20000.0
+@@ -246,9 +250,39 @@ def test_hidden_row_sanitization_bf16_production_width_and_strided(device):
+     expected_bad |= expected.float().abs().flatten(start_dim=2).amax(dim=-1) > 1.0e4
+     expected = expected.clamp(-1.0e4, 1.0e4)
+ 
++    sanitized = torch.nan_to_num(features, nan=0.0, posinf=0.0, neginf=0.0)
++    sanitized_is_noncontiguous = not sanitized.is_contiguous()
++    if device == "cpu":
++        assert (
++            sanitized.flatten(start_dim=2).untyped_storage().data_ptr()
++            != sanitized.untyped_storage().data_ptr()
++        )
++    del sanitized
++    reductions = []
++    original_aminmax = torch.aminmax
++    original_amin, original_amax = torch.amin, torch.amax
++
++    def tracked_aminmax(*args, **kwargs):
++        reductions.append("aminmax")
++        return original_aminmax(*args, **kwargs)
++
++    def tracked_amin(*args, **kwargs):
++        reductions.append("amin")
++        return original_amin(*args, **kwargs)
++
++    def tracked_amax(*args, **kwargs):
++        reductions.append("amax")
++        return original_amax(*args, **kwargs)
++
++    monkeypatch.setattr(torch, "aminmax", tracked_aminmax)
++    monkeypatch.setattr(torch, "amin", tracked_amin)
++    monkeypatch.setattr(torch, "amax", tracked_amax)
+     actual, actual_bad = trainer._sanitize_sequence_tensor(
+         features, "hidden_states", 1.0e4
+     )
++    assert reductions == (
++        ["amin", "amax"] if sanitized_is_noncontiguous else ["aminmax"]
++    )
+     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+     torch.testing.assert_close(actual_bad, expected_bad)
+     torch.testing.assert_close(features, original, atol=0, rtol=0, equal_nan=True)
+diff --git a/verl_speco/trainer/base_trainer.py b/verl_speco/trainer/base_trainer.py
+index 3f8633d..95a208f 100644
+--- a/verl_speco/trainer/base_trainer.py
++++ b/verl_speco/trainer/base_trainer.py
+@@ -5194,9 +5194,17 @@ class DrafterBaseTrainer:
+                 # so comparing the row extrema is equivalent to the legacy
+                 # full-sized FP32 absolute-max scan after invalid values are
+                 # replaced by nan_to_num.
+-                row_min, row_max = torch.aminmax(
+-                    safe_tensor.detach().flatten(start_dim=2), dim=-1
+-                )
++                detached = safe_tensor.detach()
++                reduce_dims = tuple(range(2, detached.dim()))
++                if len(reduce_dims) == 1 or detached.is_contiguous():
++                    row_min, row_max = torch.aminmax(
++                        detached.flatten(start_dim=2), dim=-1
++                    )
++                else:
++                    # Flattening can allocate a full-sized copy when the trailing
++                    # dimensions cannot be represented as a single strided dimension.
++                    row_min = torch.amin(detached, dim=reduce_dims)
++                    row_max = torch.amax(detached, dim=reduce_dims)
+                 bad_rows |= (row_min.float() < -clip_value) | (
+                     row_max.float() > clip_value
+                 )
