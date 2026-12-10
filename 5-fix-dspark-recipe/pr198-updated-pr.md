@@ -157,16 +157,3 @@ git diff --check
 The complete patch was applied to a clean checkout of base commit `bad93cf`;
 all 14 changed files matched the tested worktree exactly. Focused post-apply
 regressions then passed.
-
-## Patch footprint
-
-```text
-14 files changed, 1278 insertions(+), 94 deletions(-)
-```
-
-## AI assistance
-
-AI assistance was used to implement the review fixes, extend tests, and prepare
-this patch. The human submitter must review every changed line and run the
-relevant tests before updating the PR.
-```
