@@ -23,9 +23,10 @@ run:
 
 - resolves the live loss recipe through direct access, `module`, `_orig_mod`,
   `draft_model`, and nested combinations;
-- requires a complete, finite, non-negative numeric recipe, ignores partial
-  values, rejects conflicting wrappers, and warns when source metadata must be
-  retained;
+- requires a complete loss recipe, ignores partial values, rejects conflicting
+  wrappers, and warns when source metadata must be retained;
+- validates recipe values before the first backend `float()` conversion and
+  again on every direct or standalone serialization path;
 - covers DSpark, DSV4-DSpark, Domino, and DFlash2 according to the fields each
   backend actually exports;
 - synchronizes the active loss recipe and DSpark confidence-head topology in
@@ -55,9 +56,20 @@ Domino synchronizes `loss_decay_gamma` whenever it exports a `dflash_config`
 block, including when the source block omitted that alias. DFlash2 continues to
 export only `loss_decay_gamma` as its compatible loss field.
 
-All live recipe values must be finite, non-negative numbers. `NaN`, infinities,
-negative values, booleans, strings, and non-numeric objects fail closed instead
-of producing invalid checkpoint JSON.
+### Numeric validation
+
+All live recipe values are validated before numeric conversion and again during
+direct or standalone serialization:
+
+- booleans, `NaN`, infinities, and non-numeric objects are rejected;
+- `ce_loss_alpha` and `l1_loss_alpha` must be finite and non-negative;
+- `loss_decay_gamma` must be finite; finite negative values remain valid and
+  preserve the legacy behavior where only `gamma > 0` enables decay;
+- numeric strings such as `"4.0"` are accepted and normalized to numbers;
+- explicit `0` and `0.0` values are preserved.
+
+Invalid values fail closed instead of producing non-standard checkpoint JSON
+such as `{"__float__": "NaN"}`.
 
 ### Confidence topology
 
@@ -79,8 +91,13 @@ rules for DSpark so the two export paths cannot diverge.
 
 - Added `_orig_mod`, nested wrapper, cyclic-container, partial-recipe, and
   conflicting-recipe coverage.
-- Added fail-closed validation for non-finite, negative, boolean, and
-  non-numeric live recipe values.
+- Added fail-closed validation for non-finite, negative weight, boolean,
+  non-numeric, and invalid string values.
+- Validation now runs before backend `float()` conversion, so launch-time bool
+  values cannot silently become `0.0` or `1.0`.
+- Direct `save_pretrained()` now rejects a non-finite gamma instead of emitting
+  transformers' special-float encoding.
+- Preserved compatible finite negative gamma values.
 - DSpark-family export warns instead of silently retaining source metadata when
   a complete live recipe cannot be resolved.
 - Domino and DFlash2 `loss_decay_gamma` follows the live training model in both
@@ -120,19 +137,19 @@ CPU regression suites:
 ```bash
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
   python -m pytest -q tests/unit/test_draft_training_loop.py
-# 202 passed
+# 205 passed
 
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
   python -m pytest -q \
   tests/integration/test_dspark_trainer_backend.py \
   tests/integration/test_dsv4_dspark_trainer_backend.py
-# 175 passed
+# 178 passed
 
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
   python -m pytest -q \
   tests/integration/test_domino_backend_contract.py \
   tests/integration/test_dflash2_backend_contract.py
-# 61 passed
+# 62 passed
 ```
 
 Ascend NPU validation was also run on an idle Ascend910 device with
@@ -142,6 +159,8 @@ Ascend NPU validation was also run on an idle Ascend910 device with
 - a real DSpark forward ran on `npu:0`;
 - the NPU model completed `save_pretrained()` and reloaded with the expected
   loss and confidence metadata;
+- a finite negative gamma (`-1.0`) remained unchanged through NPU forward and
+  direct export;
 - standalone runtime config and training sidecar recorded the same active loss
   recipe and confidence topology;
 - explicit zero values survived the export path.
@@ -156,4 +175,10 @@ git diff --check
 
 The complete patch was applied to a clean checkout of base commit `bad93cf`;
 all 14 changed files matched the tested worktree exactly. Focused post-apply
-regressions then passed.
+regressions then passed (`20`, `2`, and `3` tests).
+
+## Patch footprint
+
+```text
+14 files changed, 1538 insertions(+), 108 deletions(-)
+```
