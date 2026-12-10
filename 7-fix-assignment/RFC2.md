@@ -2,6 +2,7 @@
 
 ## Summary
 
+
 verl-SpeCo currently has opt-in loss replay for DFlash/DFlash2, which bounds
 the `[active_rows, vocab]` projection/logit lifetime. Real-weight profiling
 shows that at long context the remaining whole-step peak is usually the
