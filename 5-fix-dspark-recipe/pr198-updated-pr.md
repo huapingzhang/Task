@@ -1,12 +1,12 @@
-# PR #198 信息更新建议
+# PR #198 信息更新
 
-## 建议标题
+## 标题
 
 ```text
-[BugFix][Standalone] Keep DSpark-family checkpoint recipe metadata consistent
+[BugFix][Standalone] Keep DSpark-family checkpoint metadata consistent
 ```
 
-## 建议正文
+## 正文
 
 ```markdown
 Fixes #197
@@ -23,8 +23,9 @@ run:
 
 - resolves the live loss recipe through direct access, `module`, `_orig_mod`,
   `draft_model`, and nested combinations;
-- requires a complete loss recipe, ignores partial values, rejects conflicting
-  wrappers, and warns when source metadata must be retained;
+- requires a complete, finite, non-negative numeric recipe, ignores partial
+  values, rejects conflicting wrappers, and warns when source metadata must be
+  retained;
 - covers DSpark, DSV4-DSpark, Domino, and DFlash2 according to the fields each
   backend actually exports;
 - synchronizes the active loss recipe and DSpark confidence-head topology in
@@ -50,12 +51,18 @@ For a compatible `dflash_config`:
 - `l1_loss_alpha` and `ce_loss_alpha` are updated only when already present;
 - unrelated fields such as `target_layer_ids` are preserved.
 
-Domino and DFlash2 continue to synchronize only `loss_decay_gamma`.
+Domino synchronizes `loss_decay_gamma` whenever it exports a `dflash_config`
+block, including when the source block omitted that alias. DFlash2 continues to
+export only `loss_decay_gamma` as its compatible loss field.
+
+All live recipe values must be finite, non-negative numbers. `NaN`, infinities,
+negative values, booleans, strings, and non-numeric objects fail closed instead
+of producing invalid checkpoint JSON.
 
 ### Confidence topology
 
-For DSpark and DSV4-DSpark, standalone export now synchronizes the active
-topology to both the runtime config and training sidecar:
+For DSpark and DSV4-DSpark, standalone export synchronizes the active topology
+to both the runtime config and training sidecar:
 
 - `enable_confidence_head`
 - `confidence_head_alpha`
@@ -72,10 +79,14 @@ rules for DSpark so the two export paths cannot diverge.
 
 - Added `_orig_mod`, nested wrapper, cyclic-container, partial-recipe, and
   conflicting-recipe coverage.
+- Added fail-closed validation for non-finite, negative, boolean, and
+  non-numeric live recipe values.
 - DSpark-family export warns instead of silently retaining source metadata when
   a complete live recipe cannot be resolved.
 - Domino and DFlash2 `loss_decay_gamma` follows the live training model in both
   standalone finalization and direct `build_model()` exports.
+- Domino direct and standalone exports now both add a missing
+  `dflash_config.loss_decay_gamma` alias.
 - Nested `dflash_config` and backend-specific variant metadata are kept
   consistent.
 - Fixed the stale-source behavior in `DSparkConfig.to_dict()`.
@@ -85,7 +96,7 @@ rules for DSpark so the two export paths cannot diverge.
   variant, runtime config, and training sidecar.
 - Added direct-export regressions for DSpark, DSV4-DSpark, Domino, and DFlash2.
 - Added coverage for explicit `false` / `0.0` values and source checkpoints that
-  omit the dedicated DSpark variant.
+  omit or provide a non-dict dedicated DSpark variant.
 
 ## Duplicate-work check
 
@@ -97,15 +108,19 @@ recipe synchronization.
 
 Exported standalone and direct `save_pretrained()` checkpoint metadata now
 report the loss coefficients and DSpark confidence-head topology used by the
-active training run. When the live recipe cannot be resolved, standalone export
-explicitly warns that source metadata was retained.
+active training run. Invalid live recipe values now fail the export instead of
+writing non-standard or unsafe JSON metadata. When a complete live recipe
+cannot be resolved, standalone export explicitly warns that source metadata was
+retained.
 
 ## How was this patch tested?
+
+CPU regression suites:
 
 ```bash
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
   python -m pytest -q tests/unit/test_draft_training_loop.py
-# 192 passed
+# 202 passed
 
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
   python -m pytest -q \
@@ -117,14 +132,21 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
   python -m pytest -q \
   tests/integration/test_domino_backend_contract.py \
   tests/integration/test_dflash2_backend_contract.py
-# 58 passed
+# 61 passed
 ```
 
-The patch was also applied to a clean checkout at PR head `01919fd`; the
-post-application focused regressions passed (`47`, `7`, and `2` tests across the
-standalone, DSpark/DSV4, and Domino/DFlash2 suites).
+Ascend NPU validation was also run on an idle Ascend910 device with
+`ASCEND_RT_VISIBLE_DEVICES=0`:
 
-Also passed:
+- the DSpark NPU regression test passed;
+- a real DSpark forward ran on `npu:0`;
+- the NPU model completed `save_pretrained()` and reloaded with the expected
+  loss and confidence metadata;
+- standalone runtime config and training sidecar recorded the same active loss
+  recipe and confidence topology;
+- explicit zero values survived the export path.
+
+Additional validation:
 
 ```bash
 ruff format --check <changed implementation files>
@@ -132,25 +154,15 @@ python -m py_compile <changed files>
 git diff --check
 ```
 
-`ruff check` on whole existing files still reports pre-existing repository lint
-findings outside this patch's changed lines. The new synchronization logic was
-kept within the existing module conventions and formatted successfully.
+The complete patch was applied to a clean checkout of base commit `bad93cf`;
+all 14 changed files matched the tested worktree exactly. Focused post-apply
+regressions then passed.
 
-## Final patch footprint
-
-Expected after pushing the patch:
+## Patch footprint
 
 ```text
-13 files changed, 1195 insertions(+), 128 deletions(-)
+14 files changed, 1278 insertions(+), 94 deletions(-)
 ```
-
-The review-fix patch itself changes 5 files:
-
-- `verl_speco/models/dspark/configuration_dspark.py`
-- `verl_speco/trainer/draft_training_loop.py`
-- `tests/integration/test_dspark_trainer_backend.py`
-- `tests/integration/test_dsv4_dspark_trainer_backend.py`
-- `tests/unit/test_draft_training_loop.py`
 
 ## AI assistance
 
