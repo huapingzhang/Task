@@ -1,5 +1,192 @@
+diff --git a/tests/integration/test_dflash2_backend_contract.py b/tests/integration/test_dflash2_backend_contract.py
+index 45fe8f9..8327279 100644
+--- a/tests/integration/test_dflash2_backend_contract.py
++++ b/tests/integration/test_dflash2_backend_contract.py
+@@ -80,6 +80,68 @@ def _dflash2_backend(**training_overrides):
+     )
+
+
++@pytest.mark.parametrize(
++    ("source_gamma", "override_gamma", "expected_gamma"),
++    [(7.0, 4.0, 4.0), (None, None, 7.0), (5.0, None, 5.0)],
++    ids=["launcher-override", "legacy-nested-only", "top-level"],
++)
++def test_dflash2_build_model_persists_active_loss_gamma(
++    tmp_path, monkeypatch, source_gamma, override_gamma, expected_gamma
++):
++    pytest.importorskip("torch")
++    pytest.importorskip("transformers")
++
++    from omegaconf import OmegaConf
++
++    from verl_speco.backends.dflash2_trainer_backend import DFlash2TrainerBackend
++    from verl_speco.models.dflash2 import DFlash2DraftModel
++
++    source_dir = tmp_path / "source"
++    source_dir.mkdir()
++    source = _tiny_dflash2_config().to_dict()
++    if source_gamma is None:
++        source.pop("loss_decay_gamma", None)
++    else:
++        source["loss_decay_gamma"] = source_gamma
++    source["dflash_config"]["loss_decay_gamma"] = 3.0
++    (source_dir / "config.json").write_text(json.dumps(source), encoding="utf-8")
++    training = {"dflash2_block_size": 4}
++    if override_gamma is not None:
++        training["dflash2_loss_decay_gamma"] = override_gamma
++    backend = DFlash2TrainerBackend(
++        OmegaConf.create(
++            {
++                "rollout": {
++                    "drafter": {
++                        "model_path": str(source_dir),
++                        "training": training,
++                    }
++                },
++                "model": {"path": ""},
++            }
++        ),
++        None,
++    )
++    monkeypatch.setattr(backend, "_get_target_hf_config", lambda: object())
++    monkeypatch.setattr(backend, "_normalize_dflash_config", lambda cfg, *args: cfg)
++    monkeypatch.setattr(backend, "_load_draft_state_dict", lambda path: {})
++    monkeypatch.setattr(backend, "_load_draft_checkpoint", lambda *args, **kwargs: None)
++    monkeypatch.setattr(backend, "_build_target_lm_head", lambda *args, **kwargs: None)
++    monkeypatch.setattr(
++        DFlash2DraftModel, "load_embedding", lambda *args, **kwargs: None
++    )
++
++    model, drafter_config = backend.build_model()
++    output_dir = tmp_path / "export"
++    model.draft_model.save_pretrained(output_dir)
++
++    assert model.loss_decay_gamma == pytest.approx(expected_gamma)
++    assert drafter_config.loss_decay_gamma == pytest.approx(expected_gamma)
++    exported = json.loads((output_dir / "config.json").read_text(encoding="utf-8"))
++    assert exported.get("loss_decay_gamma", 7.0) == pytest.approx(expected_gamma)
++    assert exported["dflash_config"]["loss_decay_gamma"] == pytest.approx(expected_gamma)
++
++
+ def test_dflash2_model_builds_conv_and_selector() -> None:
+     pytest.importorskip("torch")
+     pytest.importorskip("transformers")
+diff --git a/tests/integration/test_domino_backend_contract.py b/tests/integration/test_domino_backend_contract.py
+index 5a219be..7e76ab0 100644
+--- a/tests/integration/test_domino_backend_contract.py
++++ b/tests/integration/test_domino_backend_contract.py
+@@ -21,6 +21,9 @@ validated on GPU by ``ci/domino_gpu_smoke.py``.
+
+ from __future__ import annotations
+
++import json
++from types import SimpleNamespace
++
+ import pytest
+
+
+@@ -50,6 +53,99 @@ def _tiny_domino_config():
+     )
+
+
++def test_domino_build_model_persists_active_loss_gamma(tmp_path, monkeypatch):
++    pytest.importorskip("torch")
++    pytest.importorskip("transformers")
++    import json
++
++    from omegaconf import OmegaConf
++
++    from verl_speco.backends.domino_trainer_backend import DominoTrainerBackend
++    from verl_speco.models.domino import DominoDraftModel
++
++    source_dir = tmp_path / "source"
++    source_dir.mkdir()
++    source = _tiny_domino_config().to_dict()
++    source["loss_decay_gamma"] = 7.0
++    source["dflash_config"] = {
++        "loss_decay_gamma": 7.0,
++        "target_layer_ids": [1, 3],
++    }
++    (source_dir / "config.json").write_text(json.dumps(source), encoding="utf-8")
++    backend = DominoTrainerBackend(
++        OmegaConf.create(
++            {
++                "rollout": {
++                    "drafter": {
++                        "model_path": str(source_dir),
++                        "training": {"domino_loss_decay_gamma": 4.0},
++                    }
++                },
++                "model": {"path": ""},
++            }
++        ),
++        None,
++    )
++    monkeypatch.setattr(backend, "_get_target_hf_config", lambda: object())
++    monkeypatch.setattr(backend, "_normalize_dflash_config", lambda cfg, *args: cfg)
++    monkeypatch.setattr(backend, "_load_draft_state_dict", lambda path: {})
++    monkeypatch.setattr(backend, "_load_draft_checkpoint", lambda *args, **kwargs: None)
++    monkeypatch.setattr(backend, "_build_target_lm_head", lambda *args, **kwargs: None)
++    monkeypatch.setattr(DominoDraftModel, "load_embedding", lambda *args, **kwargs: None)
++
++    model, drafter_config = backend.build_model()
++    output_dir = tmp_path / "export"
++    model.draft_model.save_pretrained(output_dir)
++
++    assert model.loss_decay_gamma == pytest.approx(4.0)
++    assert drafter_config.loss_decay_gamma == pytest.approx(4.0)
++    exported = json.loads((output_dir / "config.json").read_text(encoding="utf-8"))
++    assert exported["loss_decay_gamma"] == pytest.approx(4.0)
++    assert exported["dflash_config"]["loss_decay_gamma"] == pytest.approx(4.0)
++    assert exported["dflash_config"]["target_layer_ids"] == [1, 3]
++
++
++def test_domino_direct_and_standalone_add_missing_gamma_alias(tmp_path):
++    pytest.importorskip("transformers")
++
++    from verl_speco.models.domino import DominoConfig
++    from verl_speco.trainer.draft_training_loop import (
++        _rewrite_standalone_block_runtime_config,
++    )
++
++    source_dir = tmp_path / "source"
++    checkpoint_dir = tmp_path / "checkpoint"
++    source_dir.mkdir()
++    checkpoint_dir.mkdir()
++    source = _tiny_domino_config().to_dict()
++    source["loss_decay_gamma"] = 4.0
++    source["dflash_config"] = {"target_layer_ids": [1, 3]}
++    for directory in (source_dir, checkpoint_dir):
++        (directory / "config.json").write_text(json.dumps(source), encoding="utf-8")
++
++    direct = DominoConfig.from_domino_pretrained(str(source_dir))
++    direct.loss_decay_gamma = 4.0
++    direct_config = direct.to_dict()["dflash_config"]
++
++    trainer = SimpleNamespace(
++        backend=SimpleNamespace(model_type="domino"),
++        model=SimpleNamespace(loss_decay_gamma=4.0),
++        config=SimpleNamespace(
++            rollout=SimpleNamespace(
++                drafter=SimpleNamespace(model_path=str(source_dir), training={})
++            )
++        ),
++    )
++    _rewrite_standalone_block_runtime_config(trainer, str(checkpoint_dir))
++    standalone = json.loads(
++        (checkpoint_dir / "config.json").read_text(encoding="utf-8")
++    )["dflash_config"]
++
++    assert direct_config["loss_decay_gamma"] == pytest.approx(4.0)
++    assert standalone["loss_decay_gamma"] == pytest.approx(4.0)
++    assert direct_config["target_layer_ids"] == standalone["target_layer_ids"] == [1, 3]
++
++
+ def test_domino_model_builds_projector_head() -> None:
+     pytest.importorskip("torch")
+     pytest.importorskip("transformers")
 diff --git a/tests/integration/test_dspark_trainer_backend.py b/tests/integration/test_dspark_trainer_backend.py
-index 2af8f9c..c4b0d0c 100644
+index 1686b27..c4b0d0c 100644
 --- a/tests/integration/test_dspark_trainer_backend.py
 +++ b/tests/integration/test_dspark_trainer_backend.py
 @@ -16,6 +16,7 @@ from __future__ import annotations
@@ -150,10 +337,72 @@ index 2af8f9c..c4b0d0c 100644
  def _preprocess_backend(max_window):
      backend = object.__new__(DSparkTrainerBackend)
      backend.config = SimpleNamespace(
-@@ -257,6 +391,81 @@ def test_dspark_to_dict_uses_active_loss_recipe_after_source_load(tmp_path) -> N
-     assert saved["dflash_config"] == exported["dflash_config"]
+@@ -195,6 +329,143 @@ def test_dspark_checkpoint_preserves_source_config_and_vllm_weight_names(
+     assert reloaded.to_dict()["architectures"] == source_config["architectures"]
 
 
++def test_dspark_to_dict_uses_active_loss_recipe_after_source_load(tmp_path) -> None:
++    source_dir = tmp_path / "source"
++    output_dir = tmp_path / "output"
++    source_dir.mkdir()
++    source_config = {
++        "model_type": "dspark",
++        "architectures": ["Qwen3DSparkModel"],
++        "hidden_size": 8,
++        "intermediate_size": 16,
++        "num_hidden_layers": 1,
++        "num_attention_heads": 2,
++        "num_key_value_heads": 1,
++        "vocab_size": 32,
++        "target_layer_ids": [1, 3],
++        "l1_loss_alpha": 0.9,
++        "ce_loss_alpha": 0.1,
++        "loss_decay_gamma": 7.0,
++        "dspark_config": {
++            "l1_loss_alpha": 0.9,
++            "ce_loss_alpha": 0.1,
++            "loss_decay_gamma": 7.0,
++        },
++        "dflash_config": {
++            "l1_loss_alpha": 0.9,
++            "ce_loss_alpha": 0.1,
++            "loss_decay_gamma": 7.0,
++            "target_layer_ids": [1, 3],
++        },
++    }
++    (source_dir / "config.json").write_text(
++        json.dumps(source_config), encoding="utf-8"
++    )
++    config = DSparkConfig.from_dspark_pretrained(str(source_dir))
++    config.l1_loss_alpha = 0.45
++    config.ce_loss_alpha = 0.0
++    config.loss_decay_gamma = 4.0
++
++    exported = config.to_dict()
++
++    assert exported["l1_loss_alpha"] == pytest.approx(0.45)
++    assert exported["ce_loss_alpha"] == pytest.approx(0.0)
++    assert exported["loss_decay_gamma"] == pytest.approx(4.0)
++    assert exported["dspark_config"]["l1_loss_alpha"] == pytest.approx(0.45)
++    assert exported["dspark_config"]["ce_loss_alpha"] == pytest.approx(0.0)
++    assert exported["dspark_config"]["loss_decay_gamma"] == pytest.approx(4.0)
++    assert exported["dflash_config"]["l1_loss_alpha"] == pytest.approx(0.45)
++    assert exported["dflash_config"]["ce_loss_alpha"] == pytest.approx(0.0)
++    assert exported["dflash_config"]["loss_decay_gamma"] == pytest.approx(4.0)
++    assert exported["dflash_config"]["target_layer_ids"] == [1, 3]
++    assert exported["architectures"] == ["Qwen3DSparkModel"]
++
++    config.save_pretrained(output_dir)
++    saved = json.loads((output_dir / "config.json").read_text(encoding="utf-8"))
++    assert saved["l1_loss_alpha"] == pytest.approx(0.45)
++    assert saved["ce_loss_alpha"] == pytest.approx(0.0)
++    assert saved["loss_decay_gamma"] == pytest.approx(4.0)
++    assert saved["dspark_config"]["l1_loss_alpha"] == pytest.approx(0.45)
++    assert saved["dspark_config"]["ce_loss_alpha"] == pytest.approx(0.0)
++    assert saved["dspark_config"]["loss_decay_gamma"] == pytest.approx(4.0)
++    assert saved["dflash_config"] == exported["dflash_config"]
++
++
 +def test_dspark_to_dict_syncs_confidence_topology_in_variant(tmp_path) -> None:
 +    source_dir = tmp_path / "source"
 +    source_dir.mkdir()
@@ -233,13 +482,35 @@ index 2af8f9c..c4b0d0c 100644
      block_size: int = 4,
      l1_loss_alpha: float = 0.0,
 diff --git a/tests/integration/test_dsv4_dspark_trainer_backend.py b/tests/integration/test_dsv4_dspark_trainer_backend.py
-index b0d3d0b..a79d0bf 100644
+index 320d3ad..a79d0bf 100644
 --- a/tests/integration/test_dsv4_dspark_trainer_backend.py
 +++ b/tests/integration/test_dsv4_dspark_trainer_backend.py
-@@ -166,6 +166,42 @@ def test_dsv4_config_to_dict_uses_active_loss_recipe(tmp_path):
-     assert exported["loss_decay_gamma"] == pytest.approx(4.0)
+@@ -144,6 +144,64 @@ def test_dsv4_config_pretrained_roundtrip(tmp_path):
+     assert loaded.block_size == 4
 
 
++def test_dsv4_config_to_dict_uses_active_loss_recipe(tmp_path):
++    source = _tiny_dsv4_config().to_dict()
++    source.update(
++        {
++            "l1_loss_alpha": 0.9,
++            "ce_loss_alpha": 0.1,
++            "loss_decay_gamma": 7.0,
++        }
++    )
++    (tmp_path / "config.json").write_text(json.dumps(source), encoding="utf-8")
++
++    loaded = DSV4DSparkConfig.from_dsv4_dspark_pretrained(str(tmp_path))
++    loaded.l1_loss_alpha = 0.45
++    loaded.ce_loss_alpha = 0.0
++    loaded.loss_decay_gamma = 4.0
++    exported = loaded.to_dict()
++
++    assert exported["l1_loss_alpha"] == pytest.approx(0.45)
++    assert exported["ce_loss_alpha"] == pytest.approx(0.0)
++    assert exported["loss_decay_gamma"] == pytest.approx(4.0)
++
++
 +def test_dsv4_config_to_dict_syncs_variant_confidence_topology(tmp_path):
 +    source = {
 +        "model_type": "dsv4_dspark",
@@ -279,7 +550,7 @@ index b0d3d0b..a79d0bf 100644
  # --------------------------------------------------------------------------- #
  # Backend config building / normalization
  # --------------------------------------------------------------------------- #
-@@ -925,3 +961,76 @@ def test_dsv4_build_model_wires_ce_target_source():
+@@ -903,3 +961,76 @@ def test_dsv4_build_model_wires_ce_target_source():
 
      assert model.ce_target_source == "target_argmax"
      assert model.confidence_target_mode == "probabilistic"
@@ -357,13 +628,204 @@ index b0d3d0b..a79d0bf 100644
 +    assert "ce_loss_alpha" not in exported["dflash_config"]
 +    assert exported["dflash_config"]["target_layer_ids"] == [5, 6]
 diff --git a/tests/unit/test_draft_training_loop.py b/tests/unit/test_draft_training_loop.py
-index 0d8d1b2..5f80e15 100644
+index 87733c8..b60c809 100644
 --- a/tests/unit/test_draft_training_loop.py
 +++ b/tests/unit/test_draft_training_loop.py
-@@ -1270,6 +1270,121 @@ def test_standalone_checkpoint_preserves_source_recipe_without_complete_live_rec
-     assert f"Cannot read the complete live {backend_type} loss recipe" in caplog.text
+@@ -27,6 +27,7 @@ from omegaconf import OmegaConf  # noqa: E402
+
+ from verl_speco.trainer.base_trainer import DrafterBaseTrainer  # noqa: E402
+ from verl_speco.trainer.draft_training_loop import (  # noqa: E402
++    _active_loss_recipe,
+     _assert_standalone_layer_migration,
+     _build_backend,
+     _build_standalone_tracking,
+@@ -1103,6 +1104,386 @@ def test_standalone_dspark_checkpoint_preserves_source_runtime_config(tmp_path):
+     assert saved_training_config == training_config
 
 
++_DSPARK_RECIPE = {
++    "l1_loss_alpha": 0.45,
++    "ce_loss_alpha": 0.0,
++    "loss_decay_gamma": 4.0,
++}
++_DSPARK_RECIPE_KEYS = tuple(_DSPARK_RECIPE)
++_GAMMA_RECIPE = {"loss_decay_gamma": 4.0}
++_GAMMA_RECIPE_KEYS = ("loss_decay_gamma",)
++
++
++@pytest.mark.parametrize(
++    "wrapper_attrs",
++    [
++        (),
++        ("module",),
++        ("draft_model",),
++        ("_orig_mod",),
++        ("module", "_orig_mod"),
++        ("_orig_mod", "draft_model"),
++        ("module", "draft_model"),
++    ],
++)
++def test_active_loss_recipe_unwraps_supported_training_containers(wrapper_attrs):
++    model = SimpleNamespace(**_DSPARK_RECIPE)
++    for attr in reversed(wrapper_attrs):
++        model = SimpleNamespace(**{attr: model})
++
++    assert _active_loss_recipe(model, _DSPARK_RECIPE_KEYS) == _DSPARK_RECIPE
++
++
++def test_active_loss_recipe_ignores_partial_and_cyclic_containers():
++    complete = SimpleNamespace(**_DSPARK_RECIPE)
++    partial = SimpleNamespace(ce_loss_alpha=0.25)
++    partial.draft_model = complete
++    partial.module = partial
++
++    assert _active_loss_recipe(partial, _DSPARK_RECIPE_KEYS) == _DSPARK_RECIPE
++
++
++def test_active_loss_recipe_rejects_conflicting_complete_recipes():
++    model = SimpleNamespace(
++        module=SimpleNamespace(**_DSPARK_RECIPE),
++        _orig_mod=SimpleNamespace(
++            **{**_DSPARK_RECIPE, "loss_decay_gamma": 5.0}
++        ),
++    )
++
++    with pytest.raises(ValueError, match="conflicting loss recipes"):
++        _active_loss_recipe(model, _DSPARK_RECIPE_KEYS)
++
++
++@pytest.mark.parametrize(
++    "invalid_value",
++    [float("nan"), float("inf"), float("-inf"), -0.1, True, "invalid", object()],
++)
++def test_active_loss_recipe_rejects_non_finite_or_non_numeric_values(invalid_value):
++    recipe = {**_DSPARK_RECIPE, "loss_decay_gamma": invalid_value}
++
++    with pytest.raises(ValueError, match="finite, non-negative number"):
++        _active_loss_recipe(SimpleNamespace(**recipe), _DSPARK_RECIPE_KEYS)
++
++
++def test_active_loss_recipe_preserves_explicit_zero_values():
++    recipe = {"ce_loss_alpha": 0.0, "l1_loss_alpha": 0.0, "loss_decay_gamma": 0.0}
++
++    assert _active_loss_recipe(SimpleNamespace(**recipe), _DSPARK_RECIPE_KEYS) == recipe
++
++
++@pytest.mark.parametrize(
++    ("backend_type", "variant_key", "recipe_keys"),
++    [
++        ("dspark", "dspark_config", _DSPARK_RECIPE_KEYS),
++        ("dsv4_dspark", "dsv4_dspark_config", _DSPARK_RECIPE_KEYS),
++        ("domino", "dflash_config", _GAMMA_RECIPE_KEYS),
++        ("dflash2", "dflash_config", _GAMMA_RECIPE_KEYS),
++    ],
++)
++@pytest.mark.parametrize(
++    "wrapper_attrs",
++    [(), ("module",), ("draft_model",), ("_orig_mod",), ("module", "_orig_mod")],
++)
++def test_standalone_dspark_checkpoint_overwrites_stale_source_recipe(
++    tmp_path, backend_type, variant_key, recipe_keys, wrapper_attrs
++):
++    checkpoint_dir = tmp_path / "draft_step_5"
++    checkpoint_dir.mkdir()
++    source_dir = tmp_path / "source_dspark"
++    source_dir.mkdir()
++    stale_recipe = {
++        "l1_loss_alpha": 0.9,
++        "ce_loss_alpha": 0.1,
++        "loss_decay_gamma": 7.0,
++    }
++    active_recipe = {
++        key: _DSPARK_RECIPE.get(key, _GAMMA_RECIPE.get(key)) for key in recipe_keys
++    }
++    source_config = {
++        "model_type": backend_type,
++        "target_layer_ids": [1, 9, 17],
++        **stale_recipe,
++        variant_key: {**stale_recipe, "markov_rank": 64},
++        "dflash_config": dict(stale_recipe),
++    }
++    for directory in (source_dir, checkpoint_dir):
++        (directory / "config.json").write_text(
++            json.dumps(source_config), encoding="utf-8"
++        )
++    trainer = _export_trainer(backend_type, str(source_dir))
++    training_model = SimpleNamespace(
++        **{
++            "l1_loss_alpha": 0.9,
++            "ce_loss_alpha": 0.1,
++            "loss_decay_gamma": 7.0,
++            **active_recipe,
++        }
++    )
++    # FSDP2 mutates the training model in place, so its recipe is exposed directly.
++    trainer.model = training_model
++    for attr in reversed(wrapper_attrs):
++        trainer.model = SimpleNamespace(**{attr: trainer.model})
++
++    _rewrite_standalone_block_runtime_config(trainer, str(checkpoint_dir))
++
++    for filename in ("config.json", "speco_training_config.json"):
++        exported = json.loads((checkpoint_dir / filename).read_text(encoding="utf-8"))
++        for config in (exported, exported[variant_key]):
++            assert {key: config[key] for key in active_recipe} == active_recipe
++        assert {
++            key: exported["dflash_config"][key] for key in active_recipe
++        } == active_recipe
++        if backend_type in {"dspark", "dsv4_dspark"}:
++            assert exported[variant_key]["markov_rank"] == 64
++
++
++@pytest.mark.parametrize(
++    ("backend_type", "variant_key"),
++    [
++        ("domino", "dflash_config"),
++        ("dflash2", "dflash_config"),
++        ("dspark", "dspark_config"),
++        ("dsv4_dspark", "dsv4_dspark_config"),
++    ],
++)
++def test_standalone_checkpoint_preserves_source_recipe_without_complete_live_recipe(
++    tmp_path, backend_type, variant_key, caplog
++):
++    checkpoint_dir = tmp_path / "draft_step_5"
++    checkpoint_dir.mkdir()
++    source_dir = tmp_path / "source"
++    source_dir.mkdir()
++    source_config = {
++        "model_type": backend_type,
++        "loss_decay_gamma": 7.0,
++        variant_key: {"loss_decay_gamma": 7.0},
++    }
++    training_config = {
++        "model_type": backend_type,
++        "l1_loss_alpha": 0.45,
++        "ce_loss_alpha": 0.1,
++        "loss_decay_gamma": 4.0,
++    }
++    (source_dir / "config.json").write_text(json.dumps(source_config), encoding="utf-8")
++    (checkpoint_dir / "config.json").write_text(
++        json.dumps(training_config), encoding="utf-8"
++    )
++    trainer = _export_trainer(backend_type, str(source_dir))
++    trainer.model = SimpleNamespace(ce_loss_alpha=0.45)
++
++    caplog.set_level("WARNING")
++    _rewrite_standalone_block_runtime_config(trainer, str(checkpoint_dir))
++
++    runtime_config = json.loads(
++        (checkpoint_dir / "config.json").read_text(encoding="utf-8")
++    )
++    training_sidecar = json.loads(
++        (checkpoint_dir / "speco_training_config.json").read_text(encoding="utf-8")
++    )
++    assert runtime_config["loss_decay_gamma"] == 7.0
++    assert runtime_config[variant_key]["loss_decay_gamma"] == 7.0
++    assert training_sidecar == training_config
++    assert f"Cannot read the complete live {backend_type} loss recipe" in caplog.text
++
++
 +@pytest.mark.parametrize(
 +    ("backend_type", "variant_key"),
 +    [
@@ -479,13 +941,38 @@ index 0d8d1b2..5f80e15 100644
 +            assert config["confidence_head_with_markov"] is False
 +
 +
- def test_standalone_dspark_checkpoint_uses_live_recipe_without_source_config(tmp_path):
-     checkpoint_dir = tmp_path / "draft_step_5"
-     checkpoint_dir.mkdir()
-@@ -1302,6 +1417,53 @@ def test_standalone_dspark_checkpoint_uses_live_recipe_without_source_config(tmp
-         } == _DSPARK_RECIPE
-
-
++def test_standalone_dspark_checkpoint_uses_live_recipe_without_source_config(tmp_path):
++    checkpoint_dir = tmp_path / "draft_step_5"
++    checkpoint_dir.mkdir()
++    stale_recipe = {
++        "l1_loss_alpha": 0.9,
++        "ce_loss_alpha": 0.1,
++        "loss_decay_gamma": 7.0,
++    }
++    (checkpoint_dir / "config.json").write_text(
++        json.dumps(
++            {
++                "model_type": "dspark",
++                "architectures": ["Qwen3DSparkModel"],
++                **stale_recipe,
++                "dspark_config": stale_recipe,
++            }
++        ),
++        encoding="utf-8",
++    )
++    trainer = _export_trainer("dspark", str(tmp_path / "missing-source"))
++    trainer.model = SimpleNamespace(**_DSPARK_RECIPE)
++
++    _rewrite_standalone_block_runtime_config(trainer, str(checkpoint_dir))
++
++    for filename in ("config.json", "speco_training_config.json"):
++        exported = json.loads((checkpoint_dir / filename).read_text(encoding="utf-8"))
++        assert {key: exported[key] for key in _DSPARK_RECIPE} == _DSPARK_RECIPE
++        assert {
++            key: exported["dspark_config"][key] for key in _DSPARK_RECIPE
++        } == _DSPARK_RECIPE
++
++
 +@pytest.mark.parametrize(
 +    ("backend_type", "variant_key"),
 +    [
@@ -493,8 +980,9 @@ index 0d8d1b2..5f80e15 100644
 +        ("dsv4_dspark", "dsv4_dspark_config"),
 +    ],
 +)
-+def test_standalone_dspark_checkpoint_creates_variant_without_source_child(
-+    tmp_path, backend_type, variant_key
++@pytest.mark.parametrize("has_invalid_variant", [False, True])
++def test_standalone_dspark_checkpoint_creates_variant_without_valid_source_child(
++    tmp_path, backend_type, variant_key, has_invalid_variant
 +):
 +    checkpoint_dir = tmp_path / "draft_step_5"
 +    checkpoint_dir.mkdir()
@@ -506,6 +994,8 @@ index 0d8d1b2..5f80e15 100644
 +        "confidence_head_alpha": 0.0,
 +        "confidence_head_with_markov": False,
 +    }
++    if has_invalid_variant:
++        source_config[variant_key] = False
 +    training_config = {
 +        **source_config,
 +        "enable_confidence_head": True,
@@ -536,14 +1026,309 @@ index 0d8d1b2..5f80e15 100644
  def test_standalone_dspark_checkpoint_rewrites_generic_qwen3_architecture(tmp_path):
      checkpoint_dir = tmp_path / "draft_step_5"
      checkpoint_dir.mkdir()
-diff --git a/verl_speco/models/dspark/configuration_dspark.py b/verl_speco/models/dspark/configuration_dspark.py
-index 49eae34..a0ebaae 100644
---- a/verl_speco/models/dspark/configuration_dspark.py
-+++ b/verl_speco/models/dspark/configuration_dspark.py
-@@ -51,6 +51,63 @@ _SPECULATOR_SLIDING_WINDOW_KEYS = (
-     "use_sliding_window",
- )
+diff --git a/verl_speco/backends/dflash2_trainer_backend.py b/verl_speco/backends/dflash2_trainer_backend.py
+index ce21e13..08b494c 100644
+--- a/verl_speco/backends/dflash2_trainer_backend.py
++++ b/verl_speco/backends/dflash2_trainer_backend.py
+@@ -354,6 +354,17 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
+         # convolutions and the block layout cannot drift apart.
+         block_size = self._resolved_block_size(drafter_config)
+         drafter_config.block_size = block_size
++        training_cfg = self.config.rollout.drafter.training
++        loss_decay_gamma = float(
++            training_cfg.get(
++                "dflash2_loss_decay_gamma",
++                getattr(drafter_config, "loss_decay_gamma", 7.0),
++            )
++        )
++        # Direct export serializes the draft config. Persist the resolved loss
++        # recipe before constructing the model so save_pretrained cannot restore
++        # the source checkpoint's stale gamma.
++        drafter_config.loss_decay_gamma = loss_decay_gamma
 
+         draft_model = DFlash2DraftModel(deepcopy(drafter_config))
+         if (
+@@ -370,7 +381,6 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
+         self.target_lm_head = self._build_target_lm_head(
+             target_model_path, target_hf_config
+         )
+-        training_cfg = self.config.rollout.drafter.training
+         training_model = DFlash2TrainingModel(
+             draft_model=draft_model,
+             block_size=block_size,
+@@ -379,12 +389,7 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
+                     "dflash2_num_anchors", getattr(drafter_config, "num_anchors", 512)
+                 )
+             ),
+-            loss_decay_gamma=float(
+-                training_cfg.get(
+-                    "dflash2_loss_decay_gamma",
+-                    getattr(drafter_config, "loss_decay_gamma", 7.0),
+-                )
+-            ),
++            loss_decay_gamma=loss_decay_gamma,
+             selector_loss_weight=float(
+                 training_cfg.get(
+                     "dflash2_selector_loss_weight",
+diff --git a/verl_speco/backends/domino_trainer_backend.py b/verl_speco/backends/domino_trainer_backend.py
+index 0993732..f47eab2 100644
+--- a/verl_speco/backends/domino_trainer_backend.py
++++ b/verl_speco/backends/domino_trainer_backend.py
+@@ -635,6 +635,18 @@ class DominoTrainerBackend(DFlashTrainerBackend):
+             drafter_config, target_hf_config, normalized_state, spec_model_path
+         )
+
++        training_cfg = self.config.rollout.drafter.training
++        loss_decay_gamma = float(
++            training_cfg.get(
++                "domino_loss_decay_gamma",
++                getattr(drafter_config, "loss_decay_gamma", 7.0),
++            )
++        )
++        # Direct export serializes the draft config. Persist the resolved loss
++        # recipe before constructing the model so save_pretrained cannot restore
++        # the source checkpoint's stale gamma.
++        drafter_config.loss_decay_gamma = loss_decay_gamma
++
+         draft_model = DominoDraftModel(deepcopy(drafter_config))
+         if (
+             spec_model_path
+@@ -650,7 +662,6 @@ class DominoTrainerBackend(DFlashTrainerBackend):
+         self.target_lm_head = self._build_target_lm_head(
+             target_model_path, target_hf_config
+         )
+-        training_cfg = self.config.rollout.drafter.training
+         return DominoTrainingModel(
+             draft_model=draft_model,
+             block_size=int(
+@@ -663,12 +674,7 @@ class DominoTrainerBackend(DFlashTrainerBackend):
+                     "domino_num_anchors", getattr(drafter_config, "num_anchors", 512)
+                 )
+             ),
+-            loss_decay_gamma=float(
+-                training_cfg.get(
+-                    "domino_loss_decay_gamma",
+-                    getattr(drafter_config, "loss_decay_gamma", 7.0),
+-                )
+-            ),
++            loss_decay_gamma=loss_decay_gamma,
+             pure_draft_prefix_len=int(
+                 training_cfg.get(
+                     "domino_pure_draft_prefix_len",
+diff --git a/verl_speco/backends/dspark_trainer_backend.py b/verl_speco/backends/dspark_trainer_backend.py
+index 73a7bbb..8da065e 100644
+--- a/verl_speco/backends/dspark_trainer_backend.py
++++ b/verl_speco/backends/dspark_trainer_backend.py
+@@ -1987,23 +1987,6 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
+             drafter_config, target_hf_config, normalized_state, spec_model_path
+         )
+
+-        if (
+-            spec_model_path
+-            and os.path.exists(spec_model_path)
+-            and os.path.exists(config_path)
+-        ):
+-            draft_model = DSparkDraftModel(deepcopy(drafter_config))
+-            self._load_draft_checkpoint(
+-                draft_model, spec_model_path, normalized_state=normalized_state
+-            )
+-        else:
+-            draft_model = DSparkDraftModel(deepcopy(drafter_config))
+-        draft_model.load_embedding(target_model_path)
+-        draft_model.freeze_embedding()
+-
+-        self.target_lm_head = self._build_target_lm_head(
+-            target_model_path, target_hf_config
+-        )
+         training_cfg = self.config.rollout.drafter.training
+         l1_loss_alpha = float(
+             training_cfg.get(
+@@ -2032,6 +2015,43 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
+                 ),
+             )
+         clip = training_cfg.get("hidden_state_clip_value", 1.0e4)
++        resolved_loss_recipe = {
++            "ce_loss_alpha": float(
++                training_cfg.get(
++                    "dspark_ce_loss_alpha",
++                    getattr(drafter_config, "ce_loss_alpha", 0.1),
++                )
++            ),
++            "l1_loss_alpha": l1_loss_alpha,
++            "loss_decay_gamma": float(
++                training_cfg.get(
++                    "dspark_loss_decay_gamma",
++                    getattr(drafter_config, "loss_decay_gamma", 7.0),
++                )
++            ),
++        }
++        # ``save_pretrained`` serializes the draft config, not the live training
++        # wrapper. Resolve it before constructing the draft model and persist it
++        # on that config so every export path uses the active coefficients.
++        for key, value in resolved_loss_recipe.items():
++            setattr(drafter_config, key, value)
++        if (
++            spec_model_path
++            and os.path.exists(spec_model_path)
++            and os.path.exists(config_path)
++        ):
++            draft_model = DSparkDraftModel(deepcopy(drafter_config))
++            self._load_draft_checkpoint(
++                draft_model, spec_model_path, normalized_state=normalized_state
++            )
++        else:
++            draft_model = DSparkDraftModel(deepcopy(drafter_config))
++        draft_model.load_embedding(target_model_path)
++        draft_model.freeze_embedding()
++
++        self.target_lm_head = self._build_target_lm_head(
++            target_model_path, target_hf_config
++        )
+         return DSparkTrainingModel(
+             draft_model=draft_model,
+             verifier_norm=verifier_norm,
+@@ -2048,12 +2068,7 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
+                     "dspark_num_anchors", getattr(drafter_config, "num_anchors", 512)
+                 )
+             ),
+-            loss_decay_gamma=float(
+-                training_cfg.get(
+-                    "dspark_loss_decay_gamma",
+-                    getattr(drafter_config, "loss_decay_gamma", 7.0),
+-                )
+-            ),
++            loss_decay_gamma=resolved_loss_recipe["loss_decay_gamma"],
+             loss_mode=str(training_cfg.get("dspark_loss_mode", "full_vocab")),
+             sampled_ce_negatives=int(
+                 training_cfg.get("dspark_sampled_ce_negatives", 0)
+@@ -2064,13 +2079,8 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
+             vat_config=training_cfg.get("vat", {}),
+             drafter_opd_config=training_cfg.get("drafter_opd", {}),
+             dpace_alpha=float(training_cfg.get("dspark_dpace_alpha", 0.5)),
+-            ce_loss_alpha=float(
+-                training_cfg.get(
+-                    "dspark_ce_loss_alpha",
+-                    getattr(drafter_config, "ce_loss_alpha", 0.1),
+-                )
+-            ),
+-            l1_loss_alpha=l1_loss_alpha,
++            ce_loss_alpha=resolved_loss_recipe["ce_loss_alpha"],
++            l1_loss_alpha=resolved_loss_recipe["l1_loss_alpha"],
+             lk_loss_alpha=lk_loss_alpha,
+             lk_temperature=float(training_cfg.get("lk_temperature", 1.0)),
+             lk_loss_type=str(training_cfg.get("dspark_lk_loss_type", "alpha")),
+diff --git a/verl_speco/backends/dsv4_dspark_trainer_backend.py b/verl_speco/backends/dsv4_dspark_trainer_backend.py
+index d9dd304..60b95fe 100644
+--- a/verl_speco/backends/dsv4_dspark_trainer_backend.py
++++ b/verl_speco/backends/dsv4_dspark_trainer_backend.py
+@@ -556,6 +556,34 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
+             drafter_config, target_hf_config, normalized_state, spec_model_path
+         )
+
++        resolved_loss_recipe = {
++            "ce_loss_alpha": float(
++                training_cfg.get(
++                    "dsv4_dspark_ce_loss_alpha",
++                    getattr(drafter_config, "ce_loss_alpha", 0.1),
++                )
++            ),
++            "l1_loss_alpha": (
++                float(training_cfg.get("dsv4_dspark_l1_loss_alpha", 0.0))
++                # The DSpark distribution term is the L1 distance between draft
++                # and target probabilities, which is 2 * total variation. The
++                # DSV4 release names the coefficient in TV units, so fold it in
++                # as 0.5 * tv_loss_alpha so ``l1 * alpha`` reproduces the TV loss.
++                + 0.5 * float(training_cfg.get("dsv4_dspark_tv_loss_alpha", 0.0))
++            ),
++            "loss_decay_gamma": float(
++                training_cfg.get(
++                    "dsv4_dspark_loss_decay_gamma",
++                    getattr(drafter_config, "loss_decay_gamma", 7.0),
++                )
++            ),
++        }
++        # ``save_pretrained`` serializes the draft config. Keep the live recipe
++        # there before constructing the draft model so exports that do not run
++        # standalone finalization still see it.
++        for key, value in resolved_loss_recipe.items():
++            setattr(drafter_config, key, value)
++
+         used_released_weights = False
+         if (
+             not skip_loading
+@@ -656,7 +684,6 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
+                     vocab_size, hidden_size, dtype=torch.bfloat16
+                 )
+                 self.target_lm_head = TargetHead(lm_head_weight)
+-
+         return DSparkTrainingModel(
+             draft_model=draft_model,
+             block_size=int(
+@@ -671,35 +698,13 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
+                     getattr(drafter_config, "num_anchors", 512),
+                 )
+             ),
+-            loss_decay_gamma=float(
+-                training_cfg.get(
+-                    "dsv4_dspark_loss_decay_gamma",
+-                    getattr(drafter_config, "loss_decay_gamma", 7.0),
+-                )
+-            ),
++            loss_decay_gamma=resolved_loss_recipe["loss_decay_gamma"],
+             loss_mode=str(training_cfg.get("dsv4_dspark_loss_mode", "full_vocab")),
+             sampled_ce_negatives=int(
+                 training_cfg.get("dsv4_dspark_sampled_ce_negatives", 0)
+             ),
+-            ce_loss_alpha=float(
+-                training_cfg.get(
+-                    "dsv4_dspark_ce_loss_alpha",
+-                    getattr(drafter_config, "ce_loss_alpha", 0.1),
+-                )
+-            ),
+-            l1_loss_alpha=(
+-                float(
+-                    training_cfg.get(
+-                        "dsv4_dspark_l1_loss_alpha",
+-                        0.0,
+-                    )
+-                )
+-                # The DSpark distribution term is the L1 distance between draft
+-                # and target probabilities, which is 2 * total variation. The
+-                # DSV4 release names the coefficient in TV units, so fold it in
+-                # as 0.5 * tv_loss_alpha so ``l1 * alpha`` reproduces the TV loss.
+-                + 0.5 * float(training_cfg.get("dsv4_dspark_tv_loss_alpha", 0.0))
+-            ),
++            ce_loss_alpha=resolved_loss_recipe["ce_loss_alpha"],
++            l1_loss_alpha=resolved_loss_recipe["l1_loss_alpha"],
+             confidence_head_alpha=float(
+                 training_cfg.get("dsv4_dspark_confidence_loss_alpha", 0.0)
+             ),
+diff --git a/verl_speco/checkpoint_metadata.py b/verl_speco/checkpoint_metadata.py
+new file mode 100644
+index 0000000..1352cfe
+--- /dev/null
++++ b/verl_speco/checkpoint_metadata.py
+@@ -0,0 +1,76 @@
++# Copyright 2026 Bytedance Ltd. and/or its affiliates
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Shared field synchronization for drafter checkpoint metadata."""
++
++from __future__ import annotations
++
++from copy import deepcopy
++from typing import Optional
++
 +DSPARK_LOSS_RECIPE_KEYS = (
 +    "ce_loss_alpha",
 +    "l1_loss_alpha",
@@ -580,7 +1365,7 @@ index 49eae34..a0ebaae 100644
 +    variant = target.get(variant_key) if variant_key else None
 +    if (
 +        variant_key
-+        and variant is None
++        and not isinstance(variant, dict)
 +        and create_variant
 +        and (loss_recipe or confidence)
 +    ):
@@ -600,22 +1385,66 @@ index 49eae34..a0ebaae 100644
 +    for key, value in loss_recipe.items():
 +        if key == "loss_decay_gamma" or key in dflash_config:
 +            dflash_config[key] = deepcopy(value)
-+
+diff --git a/verl_speco/models/dflash2/configuration_dflash2.py b/verl_speco/models/dflash2/configuration_dflash2.py
+index 2c0bce9..0ba7ffb 100644
+--- a/verl_speco/models/dflash2/configuration_dflash2.py
++++ b/verl_speco/models/dflash2/configuration_dflash2.py
+@@ -89,8 +89,9 @@ class DFlash2Config(DFlashConfig):
+         for key in _NESTED_DFLASH_KEYS:
+             if output.get(key) is not None:
+                 nested[key] = output[key]
+-        if nested:
+-            output["dflash_config"] = nested
++        # Keep the exported loss alias in sync without changing legacy loading.
++        nested["loss_decay_gamma"] = self.loss_decay_gamma
++        output["dflash_config"] = nested
+         return output
 
- class DSparkConfig(DFlashConfig):
-     """Configuration for the DSpark draft model.
-@@ -101,34 +158,23 @@ class DSparkConfig(DFlashConfig):
+     @classmethod
+diff --git a/verl_speco/models/domino/configuration_domino.py b/verl_speco/models/domino/configuration_domino.py
+index 33f2c49..ba90195 100644
+--- a/verl_speco/models/domino/configuration_domino.py
++++ b/verl_speco/models/domino/configuration_domino.py
+@@ -58,6 +58,14 @@ class DominoConfig(DFlashConfig):
+         self.lambda_base_start = float(lambda_base_start)
+         self.lambda_base_decay_steps = int(lambda_base_decay_steps)
+
++    def to_dict(self) -> dict:
++        """Keep a compatible DFlash loss-decay alias in sync on export."""
++        config = super().to_dict()
++        dflash_config = config.get("dflash_config")
++        if isinstance(dflash_config, dict):
++            dflash_config["loss_decay_gamma"] = self.loss_decay_gamma
++        return config
++
+     @classmethod
+     def from_domino_pretrained(cls, model_path: str):
+         config_path = os.path.join(model_path, "config.json")
+diff --git a/verl_speco/models/dspark/configuration_dspark.py b/verl_speco/models/dspark/configuration_dspark.py
+index ab94d17..0baac56 100644
+--- a/verl_speco/models/dspark/configuration_dspark.py
++++ b/verl_speco/models/dspark/configuration_dspark.py
+@@ -18,6 +18,13 @@ import os
+ from copy import deepcopy
+ from typing import Optional
+
++from verl_speco.checkpoint_metadata import (
++    DSPARK_CONFIDENCE_KEYS,
++    DSPARK_LOSS_RECIPE_KEYS,
++    DSPARK_VARIANT_CONFIG_KEYS,
++    sync_dspark_dflash_recipe,
++    sync_dspark_recipe,
++)
+ from verl_speco.models.dflash import DFlashConfig
+
+ # Speculators snapshots nest the transformer architecture under
+@@ -101,19 +108,23 @@ class DSparkConfig(DFlashConfig):
          self.loss_decay_gamma = float(loss_decay_gamma)
 
      def to_dict(self) -> dict:
--        """Preserve source fields while exporting active training-only settings."""
+-        """Preserve source fields while exporting the active confidence topology."""
 +        """Preserve source fields while exporting the active DSpark recipe."""
          config = super().to_dict()
--        live_loss_recipe = {
--            "ce_loss_alpha": self.ce_loss_alpha,
--            "l1_loss_alpha": self.l1_loss_alpha,
--            "loss_decay_gamma": self.loss_decay_gamma,
--        }
 -        confidence_config = {
 -            "enable_confidence_head": self.enable_confidence_head,
 -            "confidence_head_alpha": self.confidence_head_alpha,
@@ -626,19 +1455,12 @@ index 49eae34..a0ebaae 100644
          source_config = config.pop("_source_checkpoint_config", None)
          if source_config is not None:
              config.update(deepcopy(source_config))
-         # Training can override both the confidence topology and loss recipe after
-         # loading a source checkpoint. Those live values must win over the source
-         # JSON, just as they do in the training model.
--        config.update(live_loss_recipe)
+-        # A source checkpoint may predate the confidence head. Training can add the
+-        # head later, so these live values must win over the preserved source JSON.
 -        config.update(confidence_config)
--        variant_config = config.get(f"{self.model_type}_config")
--        if isinstance(variant_config, dict):
--            variant_config.update(live_loss_recipe)
--        dflash_config = config.get("dflash_config")
--        if isinstance(dflash_config, dict):
--            for key, value in live_loss_recipe.items():
--                if key == "loss_decay_gamma" or key in dflash_config:
--                    dflash_config[key] = value
++        # Training can override both the confidence topology and loss recipe after
++        # loading a source checkpoint. Those live values must win over the source
++        # JSON, just as they do in the training model.
 +        sync_dspark_recipe(
 +            config,
 +            loss_recipe=live_loss_recipe,
@@ -650,23 +1472,23 @@ index 49eae34..a0ebaae 100644
 
      def to_diff_dict(self) -> dict:
 diff --git a/verl_speco/trainer/draft_training_loop.py b/verl_speco/trainer/draft_training_loop.py
-index 4bd7630..548b20f 100644
+index 35749e5..f685bf5 100644
 --- a/verl_speco/trainer/draft_training_loop.py
 +++ b/verl_speco/trainer/draft_training_loop.py
-@@ -43,6 +43,13 @@ from verl.utils.device import get_device_name, get_torch_device
+@@ -42,6 +42,13 @@ from torch.distributed.device_mesh import DeviceMesh
+ from verl.utils.device import get_device_name, get_torch_device
 
  from verl_speco.backends.factory import build_trainer_backend
- from verl_speco.config import config_int, prefetch_depth, validate_timeout
-+from verl_speco.models.dspark.configuration_dspark import (
++from verl_speco.checkpoint_metadata import (
 +    DSPARK_CONFIDENCE_KEYS,
 +    DSPARK_LOSS_RECIPE_KEYS,
 +    DSPARK_VARIANT_CONFIG_KEYS,
 +    sync_dspark_dflash_recipe,
 +    sync_dspark_recipe,
 +)
+ from verl_speco.config import config_int, prefetch_depth, validate_timeout
  from verl_speco.standalone_layer_ids import normalize_standalone_layer_ids
  from verl_speco.standalone_ray_runtime import put_queue
- from verl_speco.trainer.base_trainer import (
 @@ -3506,11 +3513,8 @@ _VARIANT_RUNTIME_ALIASES: dict[str, tuple[str, tuple[str, ...]]] = {
              "num_anchors",
              "markov_rank",
@@ -695,33 +1517,67 @@ index 4bd7630..548b20f 100644
              "target_layer_ids",
              "num_context_layers",
              "num_target_layers",
-@@ -3562,8 +3563,8 @@ _VARIANT_RUNTIME_ALIASES: dict[str, tuple[str, tuple[str, ...]]] = {
+@@ -3561,6 +3562,13 @@ _VARIANT_RUNTIME_ALIASES: dict[str, tuple[str, tuple[str, ...]]] = {
+     ),
  }
 
- _LIVE_LOSS_RECIPE_KEYS: dict[str, tuple[str, ...]] = {
--    "dspark": ("ce_loss_alpha", "l1_loss_alpha", "loss_decay_gamma"),
--    "dsv4_dspark": ("ce_loss_alpha", "l1_loss_alpha", "loss_decay_gamma"),
++_LIVE_LOSS_RECIPE_KEYS: dict[str, tuple[str, ...]] = {
 +    "dspark": DSPARK_LOSS_RECIPE_KEYS,
 +    "dsv4_dspark": DSPARK_LOSS_RECIPE_KEYS,
-     "dflash2": ("loss_decay_gamma",),
-     "domino": ("loss_decay_gamma",),
- }
-@@ -3739,16 +3740,15 @@ def _active_loss_recipe(model: Any, recipe_keys: tuple[str, ...]) -> dict[str, f
-             value = getattr(candidate, key, None)
-             if value is not None:
-                 raw_recipe[key] = value
--        if raw_recipe:
--            if len(raw_recipe) == len(recipe_keys):
--                recipe = {key: float(value) for key, value in raw_recipe.items()}
--                if complete_recipe is None:
--                    complete_recipe = recipe
--                elif complete_recipe != recipe:
--                    raise ValueError(
--                        "Live training wrappers expose conflicting loss recipes: "
--                        f"{complete_recipe} and {recipe}"
--                    )
++    "dflash2": ("loss_decay_gamma",),
++    "domino": ("loss_decay_gamma",),
++}
++
+ _STANDALONE_TRAINING_LAYER_KEYS = {
+     "dflash": "dflash_target_layer_ids",
+     "dflash2": "dflash2_target_layer_ids",
+@@ -3707,16 +3715,78 @@ def _sync_standalone_export_error(
+     return failed
+
+
++def _active_loss_recipe(model: Any, recipe_keys: tuple[str, ...]) -> dict[str, float]:
++    """Read a complete loss recipe from the live training model.
++
++    Trainer wrappers can expose the recipe directly, through DDP/FSDP
++    ``module``, through ``torch.compile``'s ``_orig_mod``, or through the
++    training model's ``draft_model``. Walk all of those relationships so a
++    partial object encountered first cannot hide the complete recipe.
++    """
++
++    seen: set[int] = set()
++    pending = [model]
++    complete_recipe: dict[str, float] | None = None
++    while pending:
++        candidate = pending.pop(0)
++        if candidate is None or id(candidate) in seen:
++            continue
++        seen.add(id(candidate))
++
++        # FSDP2 mutates the training wrapper in place. Check it before
++        # following containers or descending to the draft model.
++        raw_recipe = {}
++        for key in recipe_keys:
++            value = getattr(candidate, key, None)
++            if value is not None:
++                raw_recipe[key] = value
 +        if raw_recipe and len(raw_recipe) == len(recipe_keys):
-+            recipe = {key: float(value) for key, value in raw_recipe.items()}
++            recipe = {}
++            for key, value in raw_recipe.items():
++                if isinstance(value, bool):
++                    raise ValueError(
++                        f"Live training {key} must be a finite, non-negative number"
++                    )
++                try:
++                    numeric = float(value)
++                except (TypeError, ValueError) as exc:
++                    raise ValueError(
++                        f"Live training {key} must be a finite, non-negative number"
++                    ) from exc
++                if not math.isfinite(numeric) or numeric < 0:
++                    raise ValueError(
++                        f"Live training {key} must be a finite, non-negative number"
++                    )
++                recipe[key] = numeric
 +            if complete_recipe is None:
 +                complete_recipe = recipe
 +            elif complete_recipe != recipe:
@@ -729,10 +1585,19 @@ index 4bd7630..548b20f 100644
 +                    "Live training wrappers expose conflicting loss recipes: "
 +                    f"{complete_recipe} and {recipe}"
 +                )
-
-         for attr in ("module", "_orig_mod", "draft_model"):
-             nested = getattr(candidate, attr, None)
-@@ -3765,11 +3765,12 @@ def _rewrite_standalone_block_runtime_config(
++
++        for attr in ("module", "_orig_mod", "draft_model"):
++            nested = getattr(candidate, attr, None)
++            if nested is not None:
++                pending.append(nested)
++
++    if complete_recipe is not None:
++        return complete_recipe
++    return {}
++
++
+ def _rewrite_standalone_block_runtime_config(
+     trainer: DrafterBaseTrainer,
      checkpoint_path: str,
      completed_future=None,
  ) -> None:
@@ -740,18 +1605,24 @@ index 4bd7630..548b20f 100644
 +    """Export standalone DFlash-family checkpoints with runtime-facing config.
 
      The training wrapper saves an internal SpeCo config.  For standalone
-     checkpoints we use the original drafter ``config.json`` as the runtime
--    contract, fill serving aliases, and record the live DSpark loss recipe.
+-    checkpoints we keep the original drafter ``config.json`` as the runtime
+-    contract and only merge the alias fields needed by vLLM/SGLang.
++    checkpoints we use the original drafter ``config.json`` as the runtime
 +    contract, fill serving aliases, and record the live loss recipe plus the
 +    DSpark confidence-head topology.
      """
      backend_type = getattr(getattr(trainer, "backend", None), "model_type", None)
      if backend_type not in {"dflash", "dflash2", "dspark", "dsv4_dspark", "domino"}:
-@@ -3882,15 +3883,32 @@ def _rewrite_standalone_block_runtime_config(
-         if recipe_keys
-         else {}
-     )
--    if variant_child_key and active_loss_recipe:
+@@ -3823,6 +3893,45 @@ def _rewrite_standalone_block_runtime_config(
+                     "layer id must be non-negative."
+                 )
+
++    recipe_keys = _LIVE_LOSS_RECIPE_KEYS.get(backend_type, ())
++    active_loss_recipe = (
++        _active_loss_recipe(getattr(trainer, "model", None), recipe_keys)
++        if recipe_keys
++        else {}
++    )
 +    dspark_variant_key = DSPARK_VARIANT_CONFIG_KEYS.get(backend_type)
 +    confidence_config = (
 +        {
@@ -771,25 +1642,27 @@ index 4bd7630..548b20f 100644
 +            create_variant=True,
 +        )
 +    elif variant_child_key and active_loss_recipe:
-         training_config.update(active_loss_recipe)
-         _ensure_dict_child(training_config, variant_child_key).update(
-             active_loss_recipe
-         )
--        training_dflash_config = training_config.get("dflash_config")
--        if isinstance(training_dflash_config, dict):
--            training_dflash_config.update(active_loss_recipe)
--    elif recipe_keys:
++        training_config.update(active_loss_recipe)
++        _ensure_dict_child(training_config, variant_child_key).update(
++            active_loss_recipe
++        )
 +    if dspark_variant_key or backend_type in {"domino", "dflash2"}:
 +        sync_dspark_dflash_recipe(training_config, active_loss_recipe)
 +    if recipe_keys and not active_loss_recipe:
-         logger.warning(
-             "Cannot read the complete live %s loss recipe (%s); checkpoint "
-             "metadata will retain source checkpoint values",
-@@ -3934,11 +3952,18 @@ def _rewrite_standalone_block_runtime_config(
++        logger.warning(
++            "Cannot read the complete live %s loss recipe (%s); checkpoint "
++            "metadata will retain source checkpoint values",
++            backend_type,
++            ", ".join(recipe_keys),
++        )
++
+     training_config_path = os.path.join(checkpoint_path, "speco_training_config.json")
+     DrafterBaseTrainer._atomic_json_dump(training_config, training_config_path)
+
+@@ -3859,6 +3968,18 @@ def _rewrite_standalone_block_runtime_config(
          else {}
      )
      _fill_if_missing(variant_config, training_config, variant_alias_keys)
--    if active_loss_recipe:
 +    if dspark_variant_key:
 +        sync_dspark_recipe(
 +            runtime_config,
@@ -799,10 +1672,8 @@ index 4bd7630..548b20f 100644
 +        )
 +        sync_dspark_dflash_recipe(runtime_config, active_loss_recipe)
 +    elif active_loss_recipe:
-         runtime_config.update(active_loss_recipe)
-         variant_config.update(active_loss_recipe)
--        if backend_type != "dflash":
--            dflash_config.update(active_loss_recipe)
++        runtime_config.update(active_loss_recipe)
++        variant_config.update(active_loss_recipe)
 +        sync_dspark_dflash_recipe(runtime_config, active_loss_recipe)
      if backend_type == "domino":
          variant_config["projector_type"] = str(
