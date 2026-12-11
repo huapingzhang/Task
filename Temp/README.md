@@ -48,8 +48,8 @@ Git trees exactly match the final local commits:
 
 The DeepSeek/max review sessions hit their hard timeout without producing a
 formal final finding. The conclusions above are based on independent local
-reproduction, differential checks, and regression tests. Final session logs are
-under [logs/](logs/).
+reproduction, differential checks, and regression tests. Review logs are kept
+locally and are intentionally not published.
 
 ## Publication status
 
