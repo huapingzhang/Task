@@ -1,5 +1,5 @@
 diff --git a/docs/usage.md b/docs/usage.md
-index 33b306207e96fec0037e90d3da587da6b2862b65..f8b033e0f716ceb7552069544ca4606d9b8da130 100644
+index 33b30620..f8b033e0 100644
 --- a/docs/usage.md
 +++ b/docs/usage.md
 @@ -701,6 +701,12 @@ assistant turn. Earlier history is retained. Rows contain `sample_id` and
@@ -16,7 +16,7 @@ index 33b306207e96fec0037e90d3da587da6b2862b65..f8b033e0f716ceb7552069544ca4606d
  
  ```bash
 diff --git a/tests/unit/test_draft_feature_store.py b/tests/unit/test_draft_feature_store.py
-index 496d1de5d3a04557b7f9960db7a12eea0adfe309..13140e6881fa87bdde68160070c89fdcda9799f2 100644
+index 496d1de5..13140e68 100644
 --- a/tests/unit/test_draft_feature_store.py
 +++ b/tests/unit/test_draft_feature_store.py
 @@ -175,6 +175,59 @@ def test_jsonl_token_replay_reads_input_ids_and_loss_mask(tmp_path):
@@ -80,10 +80,59 @@ index 496d1de5d3a04557b7f9960db7a12eea0adfe309..13140e6881fa87bdde68160070c89fdc
      path = tmp_path / "samples.jsonl"
      path.write_text(
 diff --git a/tests/unit/test_standalone_resume.py b/tests/unit/test_standalone_resume.py
-index f0c57739bbba920e7ce21250bad58f65efd342f7..771f7fa72b732d65d73572a7d2aa30c173ffbabe 100644
+index f0c57739..5567c98a 100644
 --- a/tests/unit/test_standalone_resume.py
 +++ b/tests/unit/test_standalone_resume.py
-@@ -1596,6 +1596,96 @@ def test_build_input_fingerprint_handles_plain_jsonl_directory(tmp_path: Path) -
+@@ -423,6 +423,48 @@ def test_rollback_accepts_bound_input_on_an_equivalent_mount(tmp_path):
+         resolve_verified_standalone_checkpoint(second, input_path=alternate)
+ 
+ 
++def test_rollback_accepts_legacy_jsonl_sidecar_fingerprint(tmp_path):
++    from verl_speco.trainer.checkpoint import (
++        resolve_verified_standalone_checkpoint,
++        write_standalone_integrity_manifest,
++    )
++
++    data_dir = tmp_path / "jsonl"
++    data_dir.mkdir()
++    shard = data_dir / "samples.jsonl"
++    shard.write_text('{"input_ids": [1, 2], "loss_mask": [0, 1]}\n', encoding="utf-8")
++    sidecar = data_dir / "samples.jsonl.errors.jsonl"
++    sidecar.write_text('{"error": "request failed"}\n', encoding="utf-8")
++    root = tmp_path / "checkpoints"
++    first = _sealed_checkpoint(root, 1, "a" * 32, input_path=data_dir)
++    second = _sealed_checkpoint(root, 2, "a" * 32, input_path=data_dir)
++    (second / "pytorch_model.bin").write_bytes(b"corrupt")
++
++    metadata_path = first / "metadata.json"
++    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
++    metadata["complete"] = False
++    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
++    resume_path = first / "standalone_resume.json"
++    resume = json.loads(resume_path.read_text(encoding="utf-8"))
++    resume["input_fingerprint"]["files"][sidecar.name] = {
++        "size_bytes": sidecar.stat().st_size,
++        "sha256": "0" * 64,
++    }
++    resume_path.write_text(json.dumps(resume), encoding="utf-8")
++    write_standalone_integrity_manifest(first, run_id="a" * 32, require_resume=True)
++    metadata["complete"] = True
++    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
++
++    assert (
++        Path(resolve_verified_standalone_checkpoint(second, input_path=data_dir))
++        == first
++    )
++
++    shard.write_text('{"input_ids": [1, 3], "loss_mask": [0, 1]}\n', encoding="utf-8")
++    with pytest.raises(ValueError, match="No verified compatible checkpoint"):
++        resolve_verified_standalone_checkpoint(second, input_path=data_dir)
++
++
+ def test_checkpoint_retention_plans_and_deletes_only_verified_owned_checkpoints(tmp_path):
+     from verl_speco.trainer.checkpoint import retire_standalone_checkpoints, verify_standalone_checkpoint_integrity
+ 
+@@ -1596,6 +1638,132 @@ def test_build_input_fingerprint_handles_plain_jsonl_directory(tmp_path: Path) -
      assert metadata["input_fingerprint"] == fingerprint
  
  
@@ -148,6 +197,42 @@ index f0c57739bbba920e7ce21250bad58f65efd342f7..771f7fa72b732d65d73572a7d2aa30c1
 +    }
 +
 +
++def test_legacy_resume_fingerprint_with_generic_directory_sidecars_still_resumes(
++    tmp_path: Path,
++) -> None:
++    data_dir = tmp_path / "data"
++    nested = data_dir / "nested"
++    nested.mkdir(parents=True)
++    (nested / "part.parquet").write_bytes(b"parquet")
++    sidecar = nested / "samples.errors.jsonl"
++    sidecar.write_text('{"error": "request failed"}\n', encoding="utf-8")
++    checkpoint_path = tmp_path / "draft_step_1"
++    save_standalone_resume(checkpoint_path, [], optimizer_step=1, input_path=data_dir)
++
++    metadata_path = checkpoint_path / "standalone_resume.json"
++    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
++    fingerprint = metadata["input_fingerprint"]
++    assert fingerprint["format"] == "directory"
++    assert set(fingerprint["files"]) == {"nested/part.parquet"}
++    fingerprint["files"][f"nested/{sidecar.name}"] = {
++        "size_bytes": sidecar.stat().st_size,
++        "sha256": "0" * 64,
++    }
++    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
++
++    consumed, loaded = load_standalone_resume(checkpoint_path, input_path=data_dir)
++    assert consumed == set()
++    assert loaded is not None
++    assert set(loaded["input_fingerprint"]["files"]) == {
++        "nested/part.parquet",
++        f"nested/{sidecar.name}",
++    }
++
++    (nested / "part.parquet").write_bytes(b"changed")
++    with pytest.raises(ValueError, match="input file changed"):
++        load_standalone_resume(checkpoint_path, input_path=data_dir)
++
++
 +def test_input_fingerprint_reports_jsonl_directory_with_only_sidecars(tmp_path: Path) -> None:
 +    sidecar = tmp_path / "samples.errors.jsonl"
 +    sidecar.write_text("{}\n", encoding="utf-8")
@@ -180,8 +265,44 @@ index f0c57739bbba920e7ce21250bad58f65efd342f7..771f7fa72b732d65d73572a7d2aa30c1
  def test_build_input_fingerprint_handles_generic_directory(tmp_path: Path) -> None:
      data_dir = tmp_path / "data"
      data_dir.mkdir()
+diff --git a/verl_speco/trainer/checkpoint.py b/verl_speco/trainer/checkpoint.py
+index b48dc4d7..8322be75 100644
+--- a/verl_speco/trainer/checkpoint.py
++++ b/verl_speco/trainer/checkpoint.py
+@@ -697,6 +697,7 @@ def resolve_verified_standalone_checkpoint(
+             from verl_speco.trainer.standalone_resume import (
+                 build_input_fingerprint,
+                 input_content_identity,
++                input_fingerprint_identity,
+                 load_standalone_resume,
+                 validate_input_identity,
+             )
+@@ -724,11 +725,18 @@ def resolve_verified_standalone_checkpoint(
+                         include_content_hash=has_hash,
+                     )
+                 current = input_fingerprints[has_hash]
+-                if (
+-                    input_content_identity(current) != saved_identity
+-                    if saved_identity is not None
+-                    else saved != current
+-                ):
++                if saved_identity is not None:
++                    if input_content_identity(current) != saved_identity:
++                        continue
++                elif isinstance(saved, dict) and saved.get("format") in {
++                    "jsonl_token_replay",
++                    "directory",
++                }:
++                    if input_fingerprint_identity(saved) != input_fingerprint_identity(
++                        current
++                    ):
++                        continue
++                elif saved != current:
+                     continue
+             except (
+                 OSError,
 diff --git a/verl_speco/trainer/feature_store.py b/verl_speco/trainer/feature_store.py
-index e7b7aae74c2566eb9b0fb6c9946757268a67289f..aa0deacd261d32b523593581dfc269c6b3543b9e 100644
+index e7b7aae7..aa0deacd 100644
 --- a/verl_speco/trainer/feature_store.py
 +++ b/verl_speco/trainer/feature_store.py
 @@ -35,6 +35,53 @@ logger = logging.getLogger(__name__)
@@ -256,7 +377,7 @@ index e7b7aae74c2566eb9b0fb6c9946757268a67289f..aa0deacd261d32b523593581dfc269c6
                  return files
          raise FileNotFoundError(f"No JSONL file found at {self.path}")
 diff --git a/verl_speco/trainer/standalone_resume.py b/verl_speco/trainer/standalone_resume.py
-index 6211d476e6e034f84318f0f57faaf33779303f64..cedf6bf44716a9721709f563dbd248cc40d239de 100644
+index 6211d476..a6d392b9 100644
 --- a/verl_speco/trainer/standalone_resume.py
 +++ b/verl_speco/trainer/standalone_resume.py
 @@ -31,6 +31,11 @@ from typing import Any, Callable, Iterable, Mapping
@@ -291,24 +412,40 @@ index 6211d476e6e034f84318f0f57faaf33779303f64..cedf6bf44716a9721709f563dbd248cc
          )
          return {
              "path": str(input_path),
-@@ -989,7 +996,19 @@ def _file_content_fingerprint(file_path: Path) -> dict[str, Any]:
+@@ -957,6 +964,7 @@ __all__ = [
+     "CONSUMED_GZIP_NAME",
+     "RESUME_METADATA_NAME",
+     "build_input_fingerprint",
++    "input_fingerprint_identity",
+     "load_standalone_resume",
+     "parse_bool_setting",
+     "save_standalone_resume",
+@@ -989,7 +997,27 @@ def _file_content_fingerprint(file_path: Path) -> dict[str, Any]:
  def _fingerprint_identity(fingerprint: dict[str, Any]) -> dict[str, Any]:
      """Fields that must match on resume; the mount path is informational only."""
  
 -    return {key: value for key, value in fingerprint.items() if key != "path"}
 +    identity = {key: value for key, value in fingerprint.items() if key != "path"}
-+    if identity.get("format") == "jsonl_token_replay":
++    if identity.get("format") in {"jsonl_token_replay", "directory"}:
 +        files = identity.get("files")
 +        if isinstance(files, Mapping):
 +            # Checkpoints written before sidecar filtering included producer
 +            # logs in this map. They were never replay inputs, so removing them
 +            # preserves the file digest identity without resuming wrong samples.
++            # Directory fingerprints key files by their relative path, so the
++            # basename predicate also removes nested sidecars.
 +            identity["files"] = {
 +                name: value
 +                for name, value in files.items()
 +                if not is_jsonl_sidecar_name(name)
 +            }
 +    return identity
++
++
++def input_fingerprint_identity(fingerprint: Mapping[str, Any]) -> dict[str, Any]:
++    """Return the Path-independent, sidecar-normalized input identity."""
++
++    return _fingerprint_identity(dict(fingerprint))
  
  
  def validate_standalone_loader_config(

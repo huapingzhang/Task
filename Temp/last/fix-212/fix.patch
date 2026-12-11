@@ -1,8 +1,8 @@
 diff --git a/tests/unit/test_step_overhead.py b/tests/unit/test_step_overhead.py
-index 8c6706cc4e020a138fd948dc6305ba08050d93f6..2b6c84e61a5aec828327e313fd2fa03d0bee285f 100644
+index 8c6706cc4e020a138fd948dc6305ba08050d93f6..acb06abfcc20c63162b1da88533fdd46c118dfc0 100644
 --- a/tests/unit/test_step_overhead.py
 +++ b/tests/unit/test_step_overhead.py
-@@ -133,6 +133,364 @@ def test_sanitizing_does_not_read_debug_counters_back_to_cpu(monkeypatch):
+@@ -133,6 +133,362 @@ def test_sanitizing_does_not_read_debug_counters_back_to_cpu(monkeypatch):
      assert result["attention_mask"].tolist() == [[0., 1.]]
  
  
@@ -123,13 +123,11 @@ index 8c6706cc4e020a138fd948dc6305ba08050d93f6..2b6c84e61a5aec828327e313fd2fa03d
 +    expected_bad |= expected.float().abs().flatten(start_dim=2).amax(dim=-1) > 1.0e4
 +    expected = expected.clamp(-1.0e4, 1.0e4)
 +
++    # The reduction branch follows the contiguity of the buffer returned by
++    # nan_to_num, not the input layout. Derive the expectation the same way
++    # instead of asserting an allocator-specific flattening behaviour.
 +    sanitized = torch.nan_to_num(features, nan=0.0, posinf=0.0, neginf=0.0)
 +    sanitized_is_noncontiguous = not sanitized.is_contiguous()
-+    if device == "cpu":
-+        assert (
-+            sanitized.flatten(start_dim=2).untyped_storage().data_ptr()
-+            != sanitized.untyped_storage().data_ptr()
-+        )
 +    del sanitized
 +    reductions = []
 +    original_aminmax = torch.aminmax

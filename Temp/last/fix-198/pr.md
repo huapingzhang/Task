@@ -4,8 +4,9 @@ Fixes #197.
 
 Standalone DSpark-family training applies launcher overrides to the live
 training model. When training starts from an existing drafter checkpoint, the
-exported metadata could retain stale loss coefficients or an obsolete
-confidence-head topology from that source checkpoint.
+exported metadata could retain stale loss coefficients, an obsolete
+confidence-head topology, or stale training-only runtime knobs from that source
+checkpoint.
 
 This change keeps checkpoint provenance consistent with the active training
 run:
@@ -14,6 +15,8 @@ run:
   `_orig_mod`, `draft_model`, and nested combinations;
 - requires a complete loss recipe, ignores partial values, rejects conflicting
   wrappers, and warns instead of silently retaining source metadata;
+- resolves training-only runtime metadata (`block_size`, `num_anchors`) from the
+  live training model for DSpark, DSV4-DSpark, Domino, and DFlash2;
 - validates recipe values before the first backend `float()` conversion and
   again during direct or standalone serialization;
 - covers DSpark, DSV4-DSpark, Domino, and DFlash2 according to the fields each
@@ -22,8 +25,11 @@ run:
   variant, and compatible `dflash_config` aliases;
 - synchronizes DSpark confidence-head settings in the flat config, dedicated
   variant, runtime `config.json`, and training sidecar;
-- resumes the live recipe before constructing the draft model, covering both
+- resolves the live recipe before constructing the draft model, covering both
   standalone finalization and direct `save_pretrained()` export;
+- lifts missing runtime, recipe, and confidence metadata from the dedicated
+  variant when an older checkpoint stores it only there (DSpark, DSV4-DSpark,
+  and Domino);
 - preserves unrelated source metadata and explicit `false` / `0.0` values.
 
 ## Export contract
@@ -56,9 +62,21 @@ variant includes runtime fields such as `block_size`, Markov settings, head
 settings, target-layer IDs, and the mask token rather than only loss and
 confidence values.
 
-The standalone finalizer re-binds the variant reference after a missing variant
-is created. Consequently target-layer migration updates the actual dict written
-to both `config.json` and `speco_training_config.json`.
+Training-only runtime knobs are resolved from the live training model, not only
+from the source checkpoint: backends persist the active `block_size` and
+`num_anchors` on the draft config before `save_pretrained()`, and
+`DSparkConfig.to_dict()` keeps the flat config and the dedicated variant in
+sync for those runtime keys instead of letting the source JSON win. Standalone
+finalization applies the same live values to the training sidecar, the runtime
+flat config, and the backend-specific variant. For DFlash2 this includes the
+pinned `block_size`, which the standalone runtime config previously could keep
+from the source checkpoint even though the trainer used a different value.
+
+The standalone finalizer also re-binds the variant reference after a missing
+variant is created. The launcher target-layer migration runs earlier, so the
+newly created variant is populated from the already-migrated flat config and
+the final runtime write updates that same dict in `config.json` and
+`speco_training_config.json`.
 
 ## Numeric validation
 
@@ -106,6 +124,9 @@ confidence updates to this supported key set.
 - Added direct-versus-standalone structural and loss-alias comparisons.
 - Added the missing variant completeness, target-layer ID, and legacy nested
   gamma round-trip coverage.
+- Added active-runtime-metadata coverage so the exported `block_size` /
+  `num_anchors` reflect the live training model rather than a stale source
+  checkpoint.
 
 ## How this patch was tested
 
@@ -121,12 +142,21 @@ python -m pytest -q \
   tests/unit/test_draft_training_loop.py \
   tests/integration/test_dflash2_backend_contract.py \
   tests/integration/test_domino_backend_contract.py
-# 472 passed
+# 479 passed
 ```
 
-`git diff --check`, Ruff check, and Ruff format check pass. The patch applies to
-current `main` at `a079b42` and the applied tree exactly matches the audited
-head.
+Related runtime contracts:
+
+```bash
+python -m pytest -q \
+  tests/integration/test_vllm_runtime_contract.py \
+  tests/integration/test_sglang_dflash2_runtime_contract.py
+# 222 passed
+```
+
+`git diff --check`, Ruff check, and Ruff format check pass on the changed
+implementation files. The patch applies to current `main` at `a079b42` and the
+applied tree exactly matches the audited head.
 
 Ascend910 results recorded for a preceding revision used
 `ASCEND_RT_VISIBLE_DEVICES=0`:
@@ -141,15 +171,16 @@ Ascend910 results recorded for a preceding revision used
 ## User-facing change
 
 Exported checkpoint metadata now reports the recipe and DSpark confidence
-topology used by the active training run. Invalid live recipe values fail the
-export instead of writing invalid metadata. Standalone export warns when a
-complete live recipe cannot be resolved and rejects non-finite JSON even when
-it falls back to source metadata.
+topology used by the active training run, and training-only runtime knobs such
+as `block_size` and `num_anchors` are exported from the live training model.
+Invalid live recipe values fail the export instead of writing invalid metadata.
+Standalone export warns when a complete live recipe cannot be resolved and
+rejects non-finite JSON even when it falls back to source metadata.
 
 ## Patch footprint
 
 Compared with current `main` at `a079b42`:
 
 ```text
-17 files changed, 1828 insertions(+), 116 deletions(-)
+17 files changed, 2234 insertions(+), 177 deletions(-)
 ```

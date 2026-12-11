@@ -1,8 +1,8 @@
 diff --git a/tests/integration/test_dflash2_backend_contract.py b/tests/integration/test_dflash2_backend_contract.py
-index df19f03923e62d6da6877899cd3b08201ef828ff..36d471c109257aaac4f6c69347c54c007b18b6c4 100644
+index df19f039..e2422a34 100644
 --- a/tests/integration/test_dflash2_backend_contract.py
 +++ b/tests/integration/test_dflash2_backend_contract.py
-@@ -80,6 +80,68 @@ def _dflash2_backend(**training_overrides):
+@@ -80,6 +80,71 @@ def _dflash2_backend(**training_overrides):
      )
  
  
@@ -31,7 +31,7 @@ index df19f03923e62d6da6877899cd3b08201ef828ff..36d471c109257aaac4f6c69347c54c00
 +        source["loss_decay_gamma"] = source_gamma
 +    source["dflash_config"]["loss_decay_gamma"] = 3.0
 +    (source_dir / "config.json").write_text(json.dumps(source), encoding="utf-8")
-+    training = {"dflash2_block_size": 4}
++    training = {"dflash2_block_size": 4, "dflash2_num_anchors": 7}
 +    if override_gamma is not None:
 +        training["dflash2_loss_decay_gamma"] = override_gamma
 +    backend = DFlash2TrainerBackend(
@@ -63,16 +63,19 @@ index df19f03923e62d6da6877899cd3b08201ef828ff..36d471c109257aaac4f6c69347c54c00
 +
 +    assert model.loss_decay_gamma == pytest.approx(expected_gamma)
 +    assert drafter_config.loss_decay_gamma == pytest.approx(expected_gamma)
++    assert model.num_anchors == 7
++    assert drafter_config.num_anchors == 7
 +    exported = json.loads((output_dir / "config.json").read_text(encoding="utf-8"))
 +    assert exported.get("loss_decay_gamma", 7.0) == pytest.approx(expected_gamma)
 +    assert exported["dflash_config"]["loss_decay_gamma"] == pytest.approx(expected_gamma)
++    assert exported["num_anchors"] == 7
 +
 +
  def test_dflash2_model_builds_conv_and_selector() -> None:
      pytest.importorskip("torch")
      pytest.importorskip("transformers")
 diff --git a/tests/integration/test_domino_backend_contract.py b/tests/integration/test_domino_backend_contract.py
-index 2bac1dad37ebec85c71bfb82189b093ee2a82995..4cd9be05df8f96be1af823458c0076262425616e 100644
+index 2bac1dad..e992f2fc 100644
 --- a/tests/integration/test_domino_backend_contract.py
 +++ b/tests/integration/test_domino_backend_contract.py
 @@ -21,6 +21,9 @@ validated on GPU by ``ci/domino_gpu_smoke.py``.
@@ -85,14 +88,13 @@ index 2bac1dad37ebec85c71bfb82189b093ee2a82995..4cd9be05df8f96be1af823458c007626
  import pytest
  
  
-@@ -50,6 +53,176 @@ def _tiny_domino_config():
+@@ -50,6 +53,227 @@ def _tiny_domino_config():
      )
  
  
 +def test_domino_build_model_persists_active_loss_gamma(tmp_path, monkeypatch):
 +    pytest.importorskip("torch")
 +    pytest.importorskip("transformers")
-+    import json
 +
 +    from omegaconf import OmegaConf
 +
@@ -114,7 +116,11 @@ index 2bac1dad37ebec85c71bfb82189b093ee2a82995..4cd9be05df8f96be1af823458c007626
 +                "rollout": {
 +                    "drafter": {
 +                        "model_path": str(source_dir),
-+                        "training": {"domino_loss_decay_gamma": 4.0},
++                        "training": {
++                            "domino_loss_decay_gamma": 4.0,
++                            "domino_block_size": 5,
++                            "domino_num_anchors": 7,
++                        },
 +                    }
 +                },
 +                "model": {"path": ""},
@@ -127,7 +133,9 @@ index 2bac1dad37ebec85c71bfb82189b093ee2a82995..4cd9be05df8f96be1af823458c007626
 +    monkeypatch.setattr(backend, "_load_draft_state_dict", lambda path: {})
 +    monkeypatch.setattr(backend, "_load_draft_checkpoint", lambda *args, **kwargs: None)
 +    monkeypatch.setattr(backend, "_build_target_lm_head", lambda *args, **kwargs: None)
-+    monkeypatch.setattr(DominoDraftModel, "load_embedding", lambda *args, **kwargs: None)
++    monkeypatch.setattr(
++        DominoDraftModel, "load_embedding", lambda *args, **kwargs: None
++    )
 +
 +    model, drafter_config = backend.build_model()
 +    output_dir = tmp_path / "export"
@@ -135,10 +143,56 @@ index 2bac1dad37ebec85c71bfb82189b093ee2a82995..4cd9be05df8f96be1af823458c007626
 +
 +    assert model.loss_decay_gamma == pytest.approx(4.0)
 +    assert drafter_config.loss_decay_gamma == pytest.approx(4.0)
++    assert model.block_size == 5
++    assert model.num_anchors == 7
 +    exported = json.loads((output_dir / "config.json").read_text(encoding="utf-8"))
 +    assert exported["loss_decay_gamma"] == pytest.approx(4.0)
 +    assert exported["dflash_config"]["loss_decay_gamma"] == pytest.approx(4.0)
++    assert exported["dflash_config"]["block_size"] == 5
++    assert exported["dflash_config"]["num_anchors"] == 7
 +    assert exported["dflash_config"]["target_layer_ids"] == [1, 3]
++
++
++def test_domino_nested_dflash_only_roundtrip_preserves_metadata(tmp_path):
++    pytest.importorskip("transformers")
++    from verl_speco.models.domino import DominoConfig
++
++    source = {
++        "model_type": "qwen3",
++        "architectures": ["DominoDraftModel"],
++        "hidden_size": 8,
++        "intermediate_size": 16,
++        "num_hidden_layers": 1,
++        "num_attention_heads": 2,
++        "num_key_value_heads": 1,
++        "vocab_size": 32,
++        "dflash_config": {
++            "block_size": 8,
++            "num_anchors": 17,
++            "projector_type": "domino",
++            "emb_dim": 64,
++            "gru_hidden_dim": 128,
++            "pure_draft_prefix_len": 2,
++            "target_layer_ids": [4, 5],
++            "mask_token_id": 31,
++            "loss_decay_gamma": 3.0,
++        },
++    }
++    (tmp_path / "config.json").write_text(json.dumps(source), encoding="utf-8")
++
++    loaded = DominoConfig.from_domino_pretrained(str(tmp_path))
++    exported = loaded.to_dict()
++
++    for config in (exported, exported["dflash_config"]):
++        assert config["block_size"] == 8
++        assert config["num_anchors"] == 17
++        assert config["projector_type"] == "domino"
++        assert config["emb_dim"] == 64
++        assert config["gru_hidden_dim"] == 128
++        assert config["pure_draft_prefix_len"] == 2
++        assert config["target_layer_ids"] == [4, 5]
++        assert config["mask_token_id"] == 31
++        assert config["loss_decay_gamma"] == pytest.approx(3.0)
 +
 +
 +def test_domino_direct_export_validates_gamma_without_dflash_config(tmp_path):
@@ -263,7 +317,7 @@ index 2bac1dad37ebec85c71bfb82189b093ee2a82995..4cd9be05df8f96be1af823458c007626
      pytest.importorskip("torch")
      pytest.importorskip("transformers")
 diff --git a/tests/integration/test_dspark_trainer_backend.py b/tests/integration/test_dspark_trainer_backend.py
-index af64022ef1713068ab328aa0d9145644d65d7441..ef70570e8a96409afdc37be14cba8497987df8e0 100644
+index af64022e..fa157fce 100644
 --- a/tests/integration/test_dspark_trainer_backend.py
 +++ b/tests/integration/test_dspark_trainer_backend.py
 @@ -16,6 +16,7 @@ from __future__ import annotations
@@ -274,7 +328,7 @@ index af64022ef1713068ab328aa0d9145644d65d7441..ef70570e8a96409afdc37be14cba8497
  import pytest
  
  torch = pytest.importorskip("torch")
-@@ -46,6 +47,139 @@ def _load_saved_state(output_dir):
+@@ -46,6 +47,146 @@ def _load_saved_state(output_dir):
      return load_file(str(output_dir / "model.safetensors"))
  
  
@@ -350,8 +404,8 @@ index af64022ef1713068ab328aa0d9145644d65d7441..ef70570e8a96409afdc37be14cba8497
 +                    "drafter": {
 +                        "model_path": str(source_dir),
 +                        "training": {
-+                            "dspark_block_size": 4,
-+                            "dspark_num_anchors": 2,
++                            "dspark_block_size": 5,
++                            "dspark_num_anchors": 3,
 +                            "dspark_markov_rank": 4,
 +                            "dspark_l1_loss_alpha": 0.45,
 +                            "dspark_ce_loss_alpha": 0.0,
@@ -395,6 +449,13 @@ index af64022ef1713068ab328aa0d9145644d65d7441..ef70570e8a96409afdc37be14cba8497
 +    assert model.l1_loss_alpha == pytest.approx(0.45)
 +    assert model.ce_loss_alpha == pytest.approx(0.0)
 +    assert model.loss_decay_gamma == pytest.approx(4.0)
++    # Training-only knobs are exported from the live run, not the source config.
++    assert model.block_size == 5
++    assert model.num_anchors == 3
++    assert exported["block_size"] == 5
++    assert exported["num_anchors"] == 3
++    assert exported["dspark_config"]["block_size"] == 5
++    assert exported["dspark_config"]["num_anchors"] == 3
 +    assert drafter_config.enable_confidence_head is True
 +    assert drafter_config.confidence_head_with_markov is True
 +    assert drafter_config.confidence_head_alpha == pytest.approx(1.0)
@@ -414,7 +475,7 @@ index af64022ef1713068ab328aa0d9145644d65d7441..ef70570e8a96409afdc37be14cba8497
  def _preprocess_backend(max_window):
      backend = object.__new__(DSparkTrainerBackend)
      backend.config = SimpleNamespace(
-@@ -175,12 +309,29 @@ def test_dspark_checkpoint_preserves_source_config_and_vllm_weight_names(
+@@ -175,12 +316,33 @@ def test_dspark_checkpoint_preserves_source_config_and_vllm_weight_names(
      saved_state = _load_saved_state(output_dir)
      json_source_config = json.loads(json.dumps(source_config))
      for key, value in json_source_config.items():
@@ -423,9 +484,13 @@ index af64022ef1713068ab328aa0d9145644d65d7441..ef70570e8a96409afdc37be14cba8497
 +            "dspark_config",
 +            "enable_confidence_head",
 +            "confidence_head_alpha",
++            # Live training metadata is exported to both the flat config and the
++            # variant; it intentionally wins over the source checkpoint.
++            "num_anchors",
 +        }:
              continue
          assert saved_config[key] == value
+-    # The source checkpoint predates the confidence head; the live topology wins.
 +    source_variant = json_source_config["dspark_config"]
 +    for key, value in source_variant.items():
 +        if key in {
@@ -436,7 +501,8 @@ index af64022ef1713068ab328aa0d9145644d65d7441..ef70570e8a96409afdc37be14cba8497
 +        }:
 +            continue
 +        assert saved_config["dspark_config"][key] == value
-     # The source checkpoint predates the confidence head; the live topology wins.
++    # Live training metadata wins in both the flat config and the variant.
++    assert saved_config["num_anchors"] == 99
 +    assert saved_config["dspark_config"]["num_anchors"] == 99
      assert saved_config["enable_confidence_head"] is True
      assert saved_config["confidence_head_alpha"] == pytest.approx(1.0)
@@ -445,10 +511,50 @@ index af64022ef1713068ab328aa0d9145644d65d7441..ef70570e8a96409afdc37be14cba8497
      assert {
          "fc.weight",
          "hidden_norm.weight",
-@@ -195,6 +346,303 @@ def test_dspark_checkpoint_preserves_source_config_and_vllm_weight_names(
+@@ -195,6 +357,343 @@ def test_dspark_checkpoint_preserves_source_config_and_vllm_weight_names(
      assert reloaded.to_dict()["architectures"] == source_config["architectures"]
  
  
++def test_dspark_nested_variant_only_roundtrip_preserves_metadata(tmp_path) -> None:
++    source = {
++        "model_type": "dspark",
++        "architectures": ["Qwen3DSparkModel"],
++        "hidden_size": 8,
++        "intermediate_size": 16,
++        "num_hidden_layers": 1,
++        "num_attention_heads": 2,
++        "num_key_value_heads": 1,
++        "vocab_size": 32,
++        "dspark_config": {
++            "target_layer_ids": [2, 10, 18],
++            "block_size": 5,
++            "num_anchors": 33,
++            "markov_rank": 64,
++            "enable_confidence_head": False,
++            "confidence_head_alpha": 0.0,
++            "confidence_head_with_markov": False,
++            "l1_loss_alpha": 0.45,
++            "ce_loss_alpha": 0.0,
++            "loss_decay_gamma": 4.0,
++        },
++    }
++    (tmp_path / "config.json").write_text(json.dumps(source), encoding="utf-8")
++    loaded = DSparkConfig.from_dspark_pretrained(str(tmp_path))
++    exported = loaded.to_dict()
++
++    for config in (exported, exported["dspark_config"]):
++        assert config["target_layer_ids"] == [2, 10, 18]
++        assert config["block_size"] == 5
++        assert config["num_anchors"] == 33
++        assert config["markov_rank"] == 64
++        assert config["enable_confidence_head"] is False
++        assert config["confidence_head_alpha"] == pytest.approx(0.0)
++        assert config["confidence_head_with_markov"] is False
++        assert config["l1_loss_alpha"] == pytest.approx(0.45)
++        assert config["ce_loss_alpha"] == pytest.approx(0.0)
++        assert config["loss_decay_gamma"] == pytest.approx(4.0)
++
++
 +def test_dspark_to_dict_uses_active_loss_recipe_after_source_load(tmp_path) -> None:
 +    source_dir = tmp_path / "source"
 +    output_dir = tmp_path / "output"
@@ -750,13 +856,33 @@ index af64022ef1713068ab328aa0d9145644d65d7441..ef70570e8a96409afdc37be14cba8497
      block_size: int = 4,
      l1_loss_alpha: float = 0.0,
 diff --git a/tests/integration/test_dsv4_dspark_trainer_backend.py b/tests/integration/test_dsv4_dspark_trainer_backend.py
-index 76bb722a2a87d0c512d86720c187097f7964f8b0..03d07e7399aeee8f460197b77e0cec2c22f4c1be 100644
+index 76bb722a..ca43ab71 100644
 --- a/tests/integration/test_dsv4_dspark_trainer_backend.py
 +++ b/tests/integration/test_dsv4_dspark_trainer_backend.py
-@@ -145,6 +145,94 @@ def test_dsv4_config_pretrained_roundtrip(tmp_path):
+@@ -145,6 +145,114 @@ def test_dsv4_config_pretrained_roundtrip(tmp_path):
      assert loaded.block_size == 4
  
  
++def test_dsv4_nested_variant_only_roundtrip_preserves_metadata(tmp_path):
++    full = _tiny_dsv4_config().to_dict()
++    variant = dict(full["dsv4_dspark_config"])
++    source = {key: value for key, value in full.items() if key not in variant}
++    source["dsv4_dspark_config"] = variant
++    (tmp_path / "config.json").write_text(json.dumps(source), encoding="utf-8")
++
++    loaded = DSV4DSparkConfig.from_dsv4_dspark_pretrained(str(tmp_path))
++    exported = loaded.to_dict()
++
++    for config in (exported, exported["dsv4_dspark_config"]):
++        assert config["block_size"] == 4
++        assert config["num_anchors"] == 2
++        assert config["target_layer_ids"] == [5, 6]
++        assert config["mask_token_id"] == 127
++        assert config["dsv4_num_heads"] == 4
++        assert config["dsv4_head_dim"] == 16
++        assert config["norm_topk_prob"] is True
++
++
 +def test_dsv4_config_to_dict_uses_active_loss_recipe(tmp_path):
 +    source = _tiny_dsv4_config().to_dict()
 +    source.update(
@@ -848,7 +974,7 @@ index 76bb722a2a87d0c512d86720c187097f7964f8b0..03d07e7399aeee8f460197b77e0cec2c
  # --------------------------------------------------------------------------- #
  # Backend config building / normalization
  # --------------------------------------------------------------------------- #
-@@ -1218,3 +1306,76 @@ def test_dsv4_build_model_wires_ce_target_source():
+@@ -1218,3 +1326,84 @@ def test_dsv4_build_model_wires_ce_target_source():
  
      assert model.ce_target_source == "target_argmax"
      assert model.confidence_target_mode == "probabilistic"
@@ -895,6 +1021,8 @@ index 76bb722a2a87d0c512d86720c187097f7964f8b0..03d07e7399aeee8f460197b77e0cec2c
 +            "dsv4_dspark_tv_loss_alpha": 0.2,
 +            "dsv4_dspark_ce_loss_alpha": 0.0,
 +            "dsv4_dspark_loss_decay_gamma": 4.0,
++            "dsv4_dspark_block_size": 5,
++            "dsv4_dspark_num_anchors": 7,
 +        }
 +    )
 +    backend = _backend(training)
@@ -911,6 +1039,12 @@ index 76bb722a2a87d0c512d86720c187097f7964f8b0..03d07e7399aeee8f460197b77e0cec2c
 +    assert model.l1_loss_alpha == pytest.approx(0.5)
 +    assert model.ce_loss_alpha == pytest.approx(0.0)
 +    assert model.loss_decay_gamma == pytest.approx(4.0)
++    assert model.block_size == 5
++    assert model.num_anchors == 7
++    assert exported["block_size"] == 5
++    assert exported["num_anchors"] == 7
++    assert exported["dsv4_dspark_config"]["block_size"] == 5
++    assert exported["dsv4_dspark_config"]["num_anchors"] == 7
 +    assert drafter_config.enable_confidence_head is True
 +    assert drafter_config.confidence_head_with_markov is True
 +    assert drafter_config.confidence_head_alpha == pytest.approx(1.0)
@@ -926,7 +1060,7 @@ index 76bb722a2a87d0c512d86720c187097f7964f8b0..03d07e7399aeee8f460197b77e0cec2c
 +    assert "ce_loss_alpha" not in exported["dflash_config"]
 +    assert exported["dflash_config"]["target_layer_ids"] == [5, 6]
 diff --git a/tests/unit/test_draft_training_loop.py b/tests/unit/test_draft_training_loop.py
-index 87733c83068515a73942e00c0c29d4b84406c647..9b0af47f3132243bc5fb2e4ed4c02e5583a1cce4 100644
+index 87733c83..c988710b 100644
 --- a/tests/unit/test_draft_training_loop.py
 +++ b/tests/unit/test_draft_training_loop.py
 @@ -27,6 +27,7 @@ from omegaconf import OmegaConf  # noqa: E402
@@ -937,7 +1071,7 @@ index 87733c83068515a73942e00c0c29d4b84406c647..9b0af47f3132243bc5fb2e4ed4c02e55
      _assert_standalone_layer_migration,
      _build_backend,
      _build_standalone_tracking,
-@@ -1103,6 +1104,477 @@ def test_standalone_dspark_checkpoint_preserves_source_runtime_config(tmp_path):
+@@ -1103,6 +1104,526 @@ def test_standalone_dspark_checkpoint_preserves_source_runtime_config(tmp_path):
      assert saved_training_config == training_config
  
  
@@ -1163,6 +1297,55 @@ index 87733c83068515a73942e00c0c29d4b84406c647..9b0af47f3132243bc5fb2e4ed4c02e55
 +    assert runtime_config[variant_key]["loss_decay_gamma"] == 7.0
 +    assert training_sidecar == training_config
 +    assert f"Cannot read the complete live {backend_type} loss recipe" in caplog.text
++
++
++@pytest.mark.parametrize(
++    ("backend_type", "variant_key", "runtime_keys"),
++    [
++        ("dspark", "dspark_config", ("block_size", "num_anchors")),
++        ("dsv4_dspark", "dsv4_dspark_config", ("block_size", "num_anchors")),
++        ("domino", "dflash_config", ("block_size", "num_anchors")),
++        ("dflash2", "dflash_config", ("block_size", "num_anchors")),
++    ],
++)
++def test_standalone_checkpoint_syncs_live_runtime_metadata(
++    tmp_path, backend_type, variant_key, runtime_keys
++):
++    checkpoint_dir = tmp_path / "draft_step_5"
++    checkpoint_dir.mkdir()
++    source_dir = tmp_path / "source"
++    source_dir.mkdir()
++    stale = {"block_size": 5, "num_anchors": 512}
++    active = {"block_size": 7, "num_anchors": 32}
++    source_config = {
++        "model_type": backend_type,
++        **stale,
++        "loss_decay_gamma": 7.0,
++        variant_key: dict(stale),
++    }
++    training_config = {
++        "model_type": backend_type,
++        **stale,
++        "loss_decay_gamma": 4.0,
++        variant_key: {**stale, "loss_decay_gamma": 4.0},
++    }
++    (source_dir / "config.json").write_text(
++        json.dumps(source_config), encoding="utf-8"
++    )
++    (checkpoint_dir / "config.json").write_text(
++        json.dumps(training_config), encoding="utf-8"
++    )
++    trainer = _export_trainer(backend_type, str(source_dir))
++    # No complete loss recipe: only the training-only runtime knobs are live.
++    trainer.model = SimpleNamespace(**active)
++
++    _rewrite_standalone_block_runtime_config(trainer, str(checkpoint_dir))
++
++    for filename in ("config.json", "speco_training_config.json"):
++        exported = json.loads((checkpoint_dir / filename).read_text(encoding="utf-8"))
++        for key in runtime_keys:
++            assert exported[key] == active[key]
++            assert exported[variant_key][key] == active[key]
 +
 +
 +@pytest.mark.parametrize(
@@ -1415,7 +1598,7 @@ index 87733c83068515a73942e00c0c29d4b84406c647..9b0af47f3132243bc5fb2e4ed4c02e55
  def test_standalone_dspark_checkpoint_rewrites_generic_qwen3_architecture(tmp_path):
      checkpoint_dir = tmp_path / "draft_step_5"
      checkpoint_dir.mkdir()
-@@ -1645,8 +2117,8 @@ def test_standalone_runtime_config_write_error_propagates(monkeypatch, tmp_path)
+@@ -1645,8 +2166,8 @@ def test_standalone_runtime_config_write_error_propagates(monkeypatch, tmp_path)
      )
      trainer = _migration_trainer("dspark", None)
  
@@ -1427,7 +1610,7 @@ index 87733c83068515a73942e00c0c29d4b84406c647..9b0af47f3132243bc5fb2e4ed4c02e55
  
      monkeypatch.setattr(
 diff --git a/verl_speco/backends/dflash2_trainer_backend.py b/verl_speco/backends/dflash2_trainer_backend.py
-index ce21e13a48dd336a4ccf2f9d6a4287261f4b97cc..51e5124145f12041300cc3ac766853e5bfa00cf1 100644
+index ce21e13a..d746f42d 100644
 --- a/verl_speco/backends/dflash2_trainer_backend.py
 +++ b/verl_speco/backends/dflash2_trainer_backend.py
 @@ -24,6 +24,7 @@ from verl_speco.backends.dflash_trainer_backend import (
@@ -1450,7 +1633,7 @@ index ce21e13a48dd336a4ccf2f9d6a4287261f4b97cc..51e5124145f12041300cc3ac766853e5
              conv_kernel_size=int(training_cfg.get("dflash2_conv_kernel_size", 2)),
              conv_group_size=int(training_cfg.get("dflash2_conv_group_size", 16)),
              selector_rank=int(training_cfg.get("dflash2_selector_rank", 256)),
-@@ -354,6 +358,18 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
+@@ -354,6 +358,24 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
          # convolutions and the block layout cannot drift apart.
          block_size = self._resolved_block_size(drafter_config)
          drafter_config.block_size = block_size
@@ -1462,14 +1645,20 @@ index ce21e13a48dd336a4ccf2f9d6a4287261f4b97cc..51e5124145f12041300cc3ac766853e5
 +                getattr(drafter_config, "loss_decay_gamma", 7.0),
 +            ),
 +        )
++        num_anchors = int(
++            training_cfg.get(
++                "dflash2_num_anchors", getattr(drafter_config, "num_anchors", 512)
++            )
++        )
 +        # Direct export serializes the draft config. Persist the resolved loss
-+        # recipe before constructing the model so save_pretrained cannot restore
-+        # the source checkpoint's stale gamma.
++        # recipe and training-only anchor count before constructing the model so
++        # save_pretrained cannot restore stale source metadata.
 +        drafter_config.loss_decay_gamma = loss_decay_gamma
++        drafter_config.num_anchors = num_anchors
  
          draft_model = DFlash2DraftModel(deepcopy(drafter_config))
          if (
-@@ -370,7 +386,6 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
+@@ -370,21 +392,11 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
          self.target_lm_head = self._build_target_lm_head(
              target_model_path, target_hf_config
          )
@@ -1477,22 +1666,24 @@ index ce21e13a48dd336a4ccf2f9d6a4287261f4b97cc..51e5124145f12041300cc3ac766853e5
          training_model = DFlash2TrainingModel(
              draft_model=draft_model,
              block_size=block_size,
-@@ -379,12 +394,7 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
-                     "dflash2_num_anchors", getattr(drafter_config, "num_anchors", 512)
-                 )
-             ),
+-            num_anchors=int(
+-                training_cfg.get(
+-                    "dflash2_num_anchors", getattr(drafter_config, "num_anchors", 512)
+-                )
+-            ),
 -            loss_decay_gamma=float(
 -                training_cfg.get(
 -                    "dflash2_loss_decay_gamma",
 -                    getattr(drafter_config, "loss_decay_gamma", 7.0),
 -                )
 -            ),
++            num_anchors=num_anchors,
 +            loss_decay_gamma=loss_decay_gamma,
              selector_loss_weight=float(
                  training_cfg.get(
                      "dflash2_selector_loss_weight",
 diff --git a/verl_speco/backends/domino_trainer_backend.py b/verl_speco/backends/domino_trainer_backend.py
-index e9f2b15eae8bad645b0175bc51006e8cdc2bbe75..675da1464a35019bca648cae6968e75128d1e74e 100644
+index e9f2b15e..c6fd7bf7 100644
 --- a/verl_speco/backends/domino_trainer_backend.py
 +++ b/verl_speco/backends/domino_trainer_backend.py
 @@ -56,6 +56,7 @@ from verl_speco.backends.dflash_trainer_backend import (
@@ -1515,7 +1706,7 @@ index e9f2b15eae8bad645b0175bc51006e8cdc2bbe75..675da1464a35019bca648cae6968e751
              emb_dim=int(training_cfg.get("domino_emb_dim", 256)),
              gru_hidden_dim=int(training_cfg.get("domino_gru_hidden_dim", 1024)),
              pure_draft_prefix_len=int(
-@@ -639,6 +643,19 @@ class DominoTrainerBackend(DFlashTrainerBackend):
+@@ -639,6 +643,31 @@ class DominoTrainerBackend(DFlashTrainerBackend):
              drafter_config, target_hf_config, normalized_state, spec_model_path
          )
  
@@ -1527,38 +1718,57 @@ index e9f2b15eae8bad645b0175bc51006e8cdc2bbe75..675da1464a35019bca648cae6968e751
 +                getattr(drafter_config, "loss_decay_gamma", 7.0),
 +            ),
 +        )
++        block_size = int(
++            training_cfg.get(
++                "domino_block_size", getattr(drafter_config, "block_size", 16)
++            )
++        )
++        num_anchors = int(
++            training_cfg.get(
++                "domino_num_anchors", getattr(drafter_config, "num_anchors", 512)
++            )
++        )
 +        # Direct export serializes the draft config. Persist the resolved loss
-+        # recipe before constructing the model so save_pretrained cannot restore
-+        # the source checkpoint's stale gamma.
++        # recipe and training-only runtime knobs before constructing the model so
++        # save_pretrained cannot restore stale source metadata.
 +        drafter_config.loss_decay_gamma = loss_decay_gamma
++        drafter_config.block_size = block_size
++        drafter_config.num_anchors = num_anchors
 +
          draft_model = DominoDraftModel(deepcopy(drafter_config))
          if (
              spec_model_path
-@@ -654,7 +671,6 @@ class DominoTrainerBackend(DFlashTrainerBackend):
+@@ -654,25 +683,11 @@ class DominoTrainerBackend(DFlashTrainerBackend):
          self.target_lm_head = self._build_target_lm_head(
              target_model_path, target_hf_config
          )
 -        training_cfg = self.config.rollout.drafter.training
          return DominoTrainingModel(
              draft_model=draft_model,
-             block_size=int(
-@@ -667,12 +683,7 @@ class DominoTrainerBackend(DFlashTrainerBackend):
-                     "domino_num_anchors", getattr(drafter_config, "num_anchors", 512)
-                 )
-             ),
+-            block_size=int(
+-                training_cfg.get(
+-                    "domino_block_size", getattr(drafter_config, "block_size", 16)
+-                )
+-            ),
+-            num_anchors=int(
+-                training_cfg.get(
+-                    "domino_num_anchors", getattr(drafter_config, "num_anchors", 512)
+-                )
+-            ),
 -            loss_decay_gamma=float(
 -                training_cfg.get(
 -                    "domino_loss_decay_gamma",
 -                    getattr(drafter_config, "loss_decay_gamma", 7.0),
 -                )
 -            ),
++            block_size=block_size,
++            num_anchors=num_anchors,
 +            loss_decay_gamma=loss_decay_gamma,
              pure_draft_prefix_len=int(
                  training_cfg.get(
                      "domino_pure_draft_prefix_len",
 diff --git a/verl_speco/backends/dspark_trainer_backend.py b/verl_speco/backends/dspark_trainer_backend.py
-index 490b8233347a10c7b75ecde7470b29849dc9125c..7346c72e717ebdf16f25e39153b5d1eddd2ccab9 100644
+index 490b8233..c111c0d0 100644
 --- a/verl_speco/backends/dspark_trainer_backend.py
 +++ b/verl_speco/backends/dspark_trainer_backend.py
 @@ -43,6 +43,7 @@ from verl_speco.integration.oldlogprob_prefix_alignment import (
@@ -1621,32 +1831,57 @@ index 490b8233347a10c7b75ecde7470b29849dc9125c..7346c72e717ebdf16f25e39153b5d1ed
          )
          lk_loss_alpha = float(training_cfg.get("dspark_lk_loss_alpha", 0.0))
          verifier_norm = None
-@@ -2187,6 +2180,45 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
+@@ -2187,26 +2180,65 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
                  ),
              )
          clip = training_cfg.get("hidden_state_clip_value", 1.0e4)
+-        return DSparkTrainingModel(
+-            draft_model=draft_model,
+-            verifier_norm=verifier_norm,
+-            target_hidden_clip_value=float(clip)
+-            if clip is not None and float(clip) > 0
+-            else None,
+-            block_size=resolve_dspark_block_size(
+-                training_cfg, drafter_config.block_size
+-            ),
+-            num_anchors=int(
 +        resolved_loss_recipe = {
 +            "ce_loss_alpha": validate_loss_recipe_value(
 +                "ce_loss_alpha",
-+                training_cfg.get(
+                 training_cfg.get(
+-                    "dspark_num_anchors", getattr(drafter_config, "num_anchors", 512)
+-                )
 +                    "dspark_ce_loss_alpha",
 +                    getattr(drafter_config, "ce_loss_alpha", 0.1),
 +                ),
-+            ),
+             ),
+-            loss_decay_gamma=float(
 +            "l1_loss_alpha": l1_loss_alpha,
 +            "loss_decay_gamma": validate_loss_recipe_value(
 +                "loss_decay_gamma",
-+                training_cfg.get(
-+                    "dspark_loss_decay_gamma",
-+                    getattr(drafter_config, "loss_decay_gamma", 7.0),
+                 training_cfg.get(
+                     "dspark_loss_decay_gamma",
+                     getattr(drafter_config, "loss_decay_gamma", 7.0),
+-                )
 +                ),
-+            ),
+             ),
 +        }
++        resolved_block_size = resolve_dspark_block_size(
++            training_cfg, drafter_config.block_size
++        )
++        resolved_num_anchors = int(
++            training_cfg.get(
++                "dspark_num_anchors", getattr(drafter_config, "num_anchors", 512)
++            )
++        )
 +        # ``save_pretrained`` serializes the draft config, not the live training
-+        # wrapper. Resolve it before constructing the draft model and persist it
-+        # on that config so every export path uses the active coefficients.
++        # wrapper. Resolve the active recipe and training-only runtime knobs
++        # before constructing the draft model and persist them on that config so
++        # every export path reports what the run actually used.
 +        for key, value in resolved_loss_recipe.items():
 +            setattr(drafter_config, key, value)
++        drafter_config.block_size = resolved_block_size
++        drafter_config.num_anchors = resolved_num_anchors
 +        if (
 +            spec_model_path
 +            and os.path.exists(spec_model_path)
@@ -1664,24 +1899,19 @@ index 490b8233347a10c7b75ecde7470b29849dc9125c..7346c72e717ebdf16f25e39153b5d1ed
 +        self.target_lm_head = self._build_target_lm_head(
 +            target_model_path, target_hf_config
 +        )
-         return DSparkTrainingModel(
-             draft_model=draft_model,
-             verifier_norm=verifier_norm,
-@@ -2201,12 +2233,7 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
-                     "dspark_num_anchors", getattr(drafter_config, "num_anchors", 512)
-                 )
-             ),
--            loss_decay_gamma=float(
--                training_cfg.get(
--                    "dspark_loss_decay_gamma",
--                    getattr(drafter_config, "loss_decay_gamma", 7.0),
--                )
--            ),
++        return DSparkTrainingModel(
++            draft_model=draft_model,
++            verifier_norm=verifier_norm,
++            target_hidden_clip_value=float(clip)
++            if clip is not None and float(clip) > 0
++            else None,
++            block_size=resolved_block_size,
++            num_anchors=resolved_num_anchors,
 +            loss_decay_gamma=resolved_loss_recipe["loss_decay_gamma"],
              loss_mode=str(training_cfg.get("dspark_loss_mode", "full_vocab")),
              sampled_ce_negatives=int(
                  training_cfg.get("dspark_sampled_ce_negatives", 0)
-@@ -2217,13 +2244,8 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
+@@ -2217,13 +2249,8 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
              vat_config=training_cfg.get("vat", {}),
              drafter_opd_config=training_cfg.get("drafter_opd", {}),
              dpace_alpha=float(training_cfg.get("dspark_dpace_alpha", 0.5)),
@@ -1698,7 +1928,7 @@ index 490b8233347a10c7b75ecde7470b29849dc9125c..7346c72e717ebdf16f25e39153b5d1ed
              lk_temperature=float(training_cfg.get("lk_temperature", 1.0)),
              lk_loss_type=str(training_cfg.get("dspark_lk_loss_type", "alpha")),
 diff --git a/verl_speco/backends/dsv4_dspark_trainer_backend.py b/verl_speco/backends/dsv4_dspark_trainer_backend.py
-index d9dd3041764fe944a42ec98191b0c13253e8a797..3571421b0f5287d17fcf05ae98692c29dd2b534c 100644
+index d9dd3041..12a217f4 100644
 --- a/verl_speco/backends/dsv4_dspark_trainer_backend.py
 +++ b/verl_speco/backends/dsv4_dspark_trainer_backend.py
 @@ -27,6 +27,7 @@ from verl_speco.backends.dspark_trainer_backend import (
@@ -1731,7 +1961,7 @@ index d9dd3041764fe944a42ec98191b0c13253e8a797..3571421b0f5287d17fcf05ae98692c29
              ),
              dsv4_num_heads=int(training_cfg.get("dsv4_dspark_backbone_num_heads", 64)),
              dsv4_head_dim=int(training_cfg.get("dsv4_dspark_backbone_head_dim", 512)),
-@@ -556,6 +564,44 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
+@@ -556,6 +564,59 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
              drafter_config, target_hf_config, normalized_state, spec_model_path
          )
  
@@ -1767,33 +1997,57 @@ index d9dd3041764fe944a42ec98191b0c13253e8a797..3571421b0f5287d17fcf05ae98692c29
 +                ),
 +            ),
 +        }
++        resolved_block_size = int(
++            training_cfg.get(
++                "dsv4_dspark_block_size",
++                getattr(drafter_config, "block_size", 6),
++            )
++        )
++        resolved_num_anchors = int(
++            training_cfg.get(
++                "dsv4_dspark_num_anchors",
++                getattr(drafter_config, "num_anchors", 512),
++            )
++        )
 +        # ``save_pretrained`` serializes the draft config. Keep the live recipe
-+        # there before constructing the draft model so exports that do not run
-+        # standalone finalization still see it.
++        # and training-only runtime knobs there before constructing the draft
++        # model so exports that do not run standalone finalization still see the
++        # values the run actually used.
 +        for key, value in resolved_loss_recipe.items():
 +            setattr(drafter_config, key, value)
++        drafter_config.block_size = resolved_block_size
++        drafter_config.num_anchors = resolved_num_anchors
 +
          used_released_weights = False
          if (
              not skip_loading
-@@ -656,7 +702,6 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
+@@ -656,50 +717,17 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                      vocab_size, hidden_size, dtype=torch.bfloat16
                  )
                  self.target_lm_head = TargetHead(lm_head_weight)
 -
          return DSparkTrainingModel(
              draft_model=draft_model,
-             block_size=int(
-@@ -671,35 +716,13 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
-                     getattr(drafter_config, "num_anchors", 512),
-                 )
-             ),
+-            block_size=int(
+-                training_cfg.get(
+-                    "dsv4_dspark_block_size",
+-                    getattr(drafter_config, "block_size", 6),
+-                )
+-            ),
+-            num_anchors=int(
+-                training_cfg.get(
+-                    "dsv4_dspark_num_anchors",
+-                    getattr(drafter_config, "num_anchors", 512),
+-                )
+-            ),
 -            loss_decay_gamma=float(
 -                training_cfg.get(
 -                    "dsv4_dspark_loss_decay_gamma",
 -                    getattr(drafter_config, "loss_decay_gamma", 7.0),
 -                )
 -            ),
++            block_size=resolved_block_size,
++            num_anchors=resolved_num_anchors,
 +            loss_decay_gamma=resolved_loss_recipe["loss_decay_gamma"],
              loss_mode=str(training_cfg.get("dsv4_dspark_loss_mode", "full_vocab")),
              sampled_ce_negatives=int(
@@ -1825,10 +2079,10 @@ index d9dd3041764fe944a42ec98191b0c13253e8a797..3571421b0f5287d17fcf05ae98692c29
              ),
 diff --git a/verl_speco/checkpoint_metadata.py b/verl_speco/checkpoint_metadata.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..e3751718d29641425107192b8a7f9894173a388a
+index 00000000..fc205de0
 --- /dev/null
 +++ b/verl_speco/checkpoint_metadata.py
-@@ -0,0 +1,125 @@
+@@ -0,0 +1,142 @@
 +# Copyright 2026 Bytedance Ltd. and/or its affiliates
 +#
 +# Licensed under the Apache License, Version 2.0 (the "License");
@@ -1954,8 +2208,25 @@ index 0000000000000000000000000000000000000000..e3751718d29641425107192b8a7f9894
 +    for key, value in loss_recipe.items():
 +        if key == "loss_decay_gamma" or key in dflash_config:
 +            dflash_config[key] = validate_loss_recipe_value(key, value)
++
++
++def lift_variant_fields(config: dict, variant_key: str, keys: tuple[str, ...]) -> None:
++    """Fill missing flat fields from the backend-specific variant.
++
++    The overlay writes runtime and recipe metadata to both the flat config and
++    the dedicated variant. Older or externally converted checkpoints may only
++    carry the variant, so lift missing values before constructing the config
++    object instead of silently falling back to class defaults on export.
++    """
++
++    variant = config.get(variant_key)
++    if not isinstance(variant, dict):
++        return
++    for key in keys:
++        if config.get(key) is None and key in variant:
++            config[key] = deepcopy(variant[key])
 diff --git a/verl_speco/models/dflash/configuration_dflash.py b/verl_speco/models/dflash/configuration_dflash.py
-index 6e2f6c0beef17e57d6945e2111d9697c258c07ce..7627573f30b75cc99ffd2df19d1c6a5125cf92be 100644
+index 6e2f6c0b..7627573f 100644
 --- a/verl_speco/models/dflash/configuration_dflash.py
 +++ b/verl_speco/models/dflash/configuration_dflash.py
 @@ -173,6 +173,18 @@ class DFlashConfig(PretrainedConfig):
@@ -1978,7 +2249,7 @@ index 6e2f6c0beef17e57d6945e2111d9697c258c07ce..7627573f30b75cc99ffd2df19d1c6a51
      def from_dflash_pretrained(cls, model_path: str):
          config_path = os.path.join(model_path, "config.json")
 diff --git a/verl_speco/models/dflash2/configuration_dflash2.py b/verl_speco/models/dflash2/configuration_dflash2.py
-index 2c0bce9c965d8644003a827c406d961e9963eda6..5c6aa121725c94a523f5e4bf440362f58888cf2a 100644
+index 2c0bce9c..5c6aa121 100644
 --- a/verl_speco/models/dflash2/configuration_dflash2.py
 +++ b/verl_speco/models/dflash2/configuration_dflash2.py
 @@ -16,6 +16,7 @@ from __future__ import annotations
@@ -2027,12 +2298,14 @@ index 2c0bce9c965d8644003a827c406d961e9963eda6..5c6aa121725c94a523f5e4bf440362f5
          for key in _NESTED_DFLASH_KEYS:
              if key not in config and key in nested:
 diff --git a/verl_speco/models/domino/configuration_domino.py b/verl_speco/models/domino/configuration_domino.py
-index 33f2c49241a0773a464a75e98dc63f6decfa7c7a..4c5565c75c40909b2c572b6f5303753617691a49 100644
+index 33f2c492..91663209 100644
 --- a/verl_speco/models/domino/configuration_domino.py
 +++ b/verl_speco/models/domino/configuration_domino.py
-@@ -16,8 +16,24 @@ from __future__ import annotations
+@@ -15,9 +15,26 @@ from __future__ import annotations
+ 
  import json
  import os
++from copy import deepcopy
  
 +from verl_speco.checkpoint_metadata import validate_loss_recipe_value
  from verl_speco.models.dflash import DFlashConfig
@@ -2055,7 +2328,7 @@ index 33f2c49241a0773a464a75e98dc63f6decfa7c7a..4c5565c75c40909b2c572b6f53037536
  
  class DominoConfig(DFlashConfig):
      """Configuration for the Domino draft model.
-@@ -49,7 +65,9 @@ class DominoConfig(DFlashConfig):
+@@ -49,7 +66,9 @@ class DominoConfig(DFlashConfig):
          self.architectures = architectures or ["DominoDraftModel"]
          self.block_size = int(block_size)
          self.num_anchors = int(num_anchors)
@@ -2066,7 +2339,7 @@ index 33f2c49241a0773a464a75e98dc63f6decfa7c7a..4c5565c75c40909b2c572b6f53037536
          self.projector_type = str(projector_type)
          self.emb_dim = int(emb_dim)
          self.gru_hidden_dim = int(gru_hidden_dim)
-@@ -58,6 +76,19 @@ class DominoConfig(DFlashConfig):
+@@ -58,6 +77,19 @@ class DominoConfig(DFlashConfig):
          self.lambda_base_start = float(lambda_base_start)
          self.lambda_base_decay_steps = int(lambda_base_decay_steps)
  
@@ -2086,11 +2359,25 @@ index 33f2c49241a0773a464a75e98dc63f6decfa7c7a..4c5565c75c40909b2c572b6f53037536
      @classmethod
      def from_domino_pretrained(cls, model_path: str):
          config_path = os.path.join(model_path, "config.json")
+@@ -67,4 +99,13 @@ class DominoConfig(DFlashConfig):
+         config["model_type"] = cls.model_type
+         config["architectures"] = ["DominoDraftModel"]
+         config.setdefault("projector_type", "domino")
++        # External/older Domino checkpoints may keep the serving/runtime knobs
++        # only in the DFlash-compatible block. Lift missing flat values so a
++        # plain load/export round-trip preserves them instead of substituting
++        # class defaults. A flat value still wins when both are present.
++        dflash_config = config.get("dflash_config")
++        if isinstance(dflash_config, dict):
++            for key in _RUNTIME_DFLASH_KEYS:
++                if config.get(key) is None and key in dflash_config:
++                    config[key] = deepcopy(dflash_config[key])
+         return cls.from_dict(config)
 diff --git a/verl_speco/models/dspark/configuration_dspark.py b/verl_speco/models/dspark/configuration_dspark.py
-index ab94d17c38e601ef28ac16c23c099c99dfaf33b9..069a441f6c18bf8405f449aaa4d2555efc9878c2 100644
+index ab94d17c..295bfc43 100644
 --- a/verl_speco/models/dspark/configuration_dspark.py
 +++ b/verl_speco/models/dspark/configuration_dspark.py
-@@ -18,6 +18,15 @@ import os
+@@ -18,6 +18,16 @@ import os
  from copy import deepcopy
  from typing import Optional
  
@@ -2099,6 +2386,7 @@ index ab94d17c38e601ef28ac16c23c099c99dfaf33b9..069a441f6c18bf8405f449aaa4d2555e
 +    DSPARK_LOSS_RECIPE_KEYS,
 +    DSPARK_VARIANT_CONFIG_KEYS,
 +    DSPARK_VARIANT_RUNTIME_KEYS,
++    lift_variant_fields,
 +    sync_dspark_dflash_recipe,
 +    sync_dspark_recipe,
 +    validate_loss_recipe_value,
@@ -2106,7 +2394,7 @@ index ab94d17c38e601ef28ac16c23c099c99dfaf33b9..069a441f6c18bf8405f449aaa4d2555e
  from verl_speco.models.dflash import DFlashConfig
  
  # Speculators snapshots nest the transformer architecture under
-@@ -96,24 +105,38 @@ class DSparkConfig(DFlashConfig):
+@@ -96,24 +106,43 @@ class DSparkConfig(DFlashConfig):
          )
          self.confidence_head_with_markov = bool(confidence_head_with_markov)
          self.confidence_detach_backbone = bool(confidence_detach_backbone)
@@ -2143,7 +2431,12 @@ index ab94d17c38e601ef28ac16c23c099c99dfaf33b9..069a441f6c18bf8405f449aaa4d2555e
 -        config.update(confidence_config)
 +        # Training can override both the confidence topology and loss recipe after
 +        # loading a source checkpoint. Those live values must win over the source
-+        # JSON, just as they do in the training model.
++        # JSON, just as they do in the training model. The flat config and the
++        # dedicated variant describe the same run, so runtime knobs the trainer
++        # resolved (block size, anchors, layer selection) must not disagree with
++        # the variant either.
++        for key, value in variant_config.items():
++            config[key] = deepcopy(value)
 +        sync_dspark_recipe(
 +            config,
 +            loss_recipe=live_loss_recipe,
@@ -2156,23 +2449,107 @@ index ab94d17c38e601ef28ac16c23c099c99dfaf33b9..069a441f6c18bf8405f449aaa4d2555e
          return config
  
      def to_diff_dict(self) -> dict:
+@@ -153,6 +182,18 @@ class DSparkConfig(DFlashConfig):
+             internal_config["target_layer_ids"] = [
+                 int(layer_id) for layer_id in aux_layer_ids
+             ]
++        # Older/external checkpoints may keep runtime and recipe metadata only in
++        # the dedicated variant; lift it before defaults are applied so a plain
++        # load/export round-trip preserves the checkpoint instead of rewriting it.
++        lift_variant_fields(
++            internal_config,
++            DSPARK_VARIANT_CONFIG_KEYS[cls.model_type],
++            (
++                *DSPARK_VARIANT_RUNTIME_KEYS,
++                *DSPARK_CONFIDENCE_KEYS,
++                *DSPARK_LOSS_RECIPE_KEYS,
++            ),
++        )
+         if "enable_confidence_head" not in internal_config:
+             internal_config["enable_confidence_head"] = (
+                 float(internal_config.get("confidence_head_alpha", 0.0)) > 0.0
 diff --git a/verl_speco/models/dsv4_dspark/configuration_dsv4_dspark.py b/verl_speco/models/dsv4_dspark/configuration_dsv4_dspark.py
-index c2f1a8c3cb673c7b2599ec3d1dedb1729a06bbd0..857fa532f405413a82a889890d1cf679efe18673 100755
+index c2f1a8c3..a55bc4d2 100755
 --- a/verl_speco/models/dsv4_dspark/configuration_dsv4_dspark.py
 +++ b/verl_speco/models/dsv4_dspark/configuration_dsv4_dspark.py
-@@ -113,6 +113,7 @@ class DSV4DSparkConfig(DSparkConfig):
+@@ -15,6 +15,12 @@ from __future__ import annotations
+ 
+ import logging
+ 
++from verl_speco.checkpoint_metadata import (
++    DSPARK_CONFIDENCE_KEYS,
++    DSPARK_LOSS_RECIPE_KEYS,
++    DSPARK_VARIANT_RUNTIME_KEYS,
++    lift_variant_fields,
++)
+ from verl_speco.models.dspark import DSparkConfig
+ 
+ logger = logging.getLogger(__name__)
+@@ -22,6 +28,32 @@ logger = logging.getLogger(__name__)
+ 
+ DSV4_SCORING_FUNCS = frozenset({"softmax", "sigmoid", "sqrtsoftplus"})
+ 
++DSV4_VARIANT_KEYS = (
++    "dsv4_num_heads",
++    "dsv4_head_dim",
++    "dsv4_rope_head_dim",
++    "dsv4_q_lora_rank",
++    "dsv4_o_lora_rank",
++    "dsv4_o_groups",
++    "dsv4_window_size",
++    "dsv4_rope_theta",
++    "dsv4_rope_factor",
++    "dsv4_original_seq_len",
++    "dsv4_beta_fast",
++    "dsv4_beta_slow",
++    "dsv4_n_routed_experts",
++    "dsv4_n_shared_experts",
++    "dsv4_n_activated_experts",
++    "dsv4_moe_inter_dim",
++    "dsv4_score_func",
++    "dsv4_route_scale",
++    "dsv4_swiglu_limit",
++    "dsv4_hc_mult",
++    "dsv4_hc_sinkhorn_iters",
++    "dsv4_hc_eps",
++    "norm_topk_prob",
++)
++
+ 
+ def resolve_scoring_func(value: object) -> str | None:
+     """Return a supported serving scoring function, or None when unset/invalid."""
+@@ -113,32 +145,12 @@ class DSV4DSparkConfig(DSparkConfig):
  
      def to_dict(self) -> dict:
          config = super().to_dict()
-+        variant = config.get("dsv4_dspark_config")
-         for key in (
-             "dsv4_num_heads",
-             "dsv4_head_dim",
-@@ -138,7 +139,10 @@ class DSV4DSparkConfig(DSparkConfig):
-             "dsv4_hc_eps",
-             "norm_topk_prob",
-         ):
+-        for key in (
+-            "dsv4_num_heads",
+-            "dsv4_head_dim",
+-            "dsv4_rope_head_dim",
+-            "dsv4_q_lora_rank",
+-            "dsv4_o_lora_rank",
+-            "dsv4_o_groups",
+-            "dsv4_window_size",
+-            "dsv4_rope_theta",
+-            "dsv4_rope_factor",
+-            "dsv4_original_seq_len",
+-            "dsv4_beta_fast",
+-            "dsv4_beta_slow",
+-            "dsv4_n_routed_experts",
+-            "dsv4_n_shared_experts",
+-            "dsv4_n_activated_experts",
+-            "dsv4_moe_inter_dim",
+-            "dsv4_score_func",
+-            "dsv4_route_scale",
+-            "dsv4_swiglu_limit",
+-            "dsv4_hc_mult",
+-            "dsv4_hc_sinkhorn_iters",
+-            "dsv4_hc_eps",
+-            "norm_topk_prob",
+-        ):
 -            config[key] = getattr(self, key)
++        variant = config.get("dsv4_dspark_config")
++        for key in DSV4_VARIANT_KEYS:
 +            value = getattr(self, key)
 +            config[key] = value
 +            if isinstance(variant, dict):
@@ -2180,8 +2557,28 @@ index c2f1a8c3cb673c7b2599ec3d1dedb1729a06bbd0..857fa532f405413a82a889890d1cf679
          return config
  
      def to_diff_dict(self) -> dict:
+@@ -218,6 +230,19 @@ class DSV4DSparkConfig(DSparkConfig):
+                 if value is not None:
+                     internal_config[target_key] = value
+                     break
++        # Older/external checkpoints may only carry the variant block. Lift its
++        # fields before defaults are applied so a plain load/export round-trip
++        # preserves the checkpoint.
++        lift_variant_fields(
++            internal_config,
++            "dsv4_dspark_config",
++            (
++                *DSPARK_VARIANT_RUNTIME_KEYS,
++                *DSPARK_CONFIDENCE_KEYS,
++                *DSPARK_LOSS_RECIPE_KEYS,
++                *DSV4_VARIANT_KEYS,
++            ),
++        )
+         if "enable_confidence_head" not in internal_config:
+             internal_config["enable_confidence_head"] = (
+                 float(internal_config.get("confidence_head_alpha", 0.0)) > 0.0
 diff --git a/verl_speco/trainer/base_trainer.py b/verl_speco/trainer/base_trainer.py
-index 470cf4f2b9e27edcdbfff1a27b4ff248815988ec..f72c388c015c029ba02ca70f7427ae76725f9930 100644
+index 470cf4f2..f72c388c 100644
 --- a/verl_speco/trainer/base_trainer.py
 +++ b/verl_speco/trainer/base_trainer.py
 @@ -2586,11 +2586,13 @@ class DrafterBaseTrainer:
@@ -2201,7 +2598,7 @@ index 470cf4f2b9e27edcdbfff1a27b4ff248815988ec..f72c388c015c029ba02ca70f7427ae76
                  os.fsync(f.fileno())
              os.replace(temporary_path, output_path)
 diff --git a/verl_speco/trainer/draft_training_loop.py b/verl_speco/trainer/draft_training_loop.py
-index 27107183c0dd2c19d27d02d1560a582e5c343d77..2101641df7360e31dd5cd9b3dc2e0646e0c21963 100644
+index 27107183..8a0969c5 100644
 --- a/verl_speco/trainer/draft_training_loop.py
 +++ b/verl_speco/trainer/draft_training_loop.py
 @@ -42,6 +42,14 @@ from torch.distributed.device_mesh import DeviceMesh
@@ -2247,7 +2644,7 @@ index 27107183c0dd2c19d27d02d1560a582e5c343d77..2101641df7360e31dd5cd9b3dc2e0646
              "target_layer_ids",
              "num_context_layers",
              "num_target_layers",
-@@ -3561,6 +3563,13 @@ _VARIANT_RUNTIME_ALIASES: dict[str, tuple[str, tuple[str, ...]]] = {
+@@ -3561,6 +3563,24 @@ _VARIANT_RUNTIME_ALIASES: dict[str, tuple[str, tuple[str, ...]]] = {
      ),
  }
  
@@ -2258,10 +2655,21 @@ index 27107183c0dd2c19d27d02d1560a582e5c343d77..2101641df7360e31dd5cd9b3dc2e0646
 +    "domino": ("loss_decay_gamma",),
 +}
 +
++# Training-only knobs that are written to the exported variant/sidecar but are
++# resolved from the launcher rather than the source checkpoint. DFlash2 pins
++# ``block_size`` on the draft config too, but the standalone runtime config is
++# built from the source checkpoint and still needs the live value.
++_LIVE_RUNTIME_METADATA_KEYS: dict[str, tuple[str, ...]] = {
++    "dspark": ("block_size", "num_anchors"),
++    "dsv4_dspark": ("block_size", "num_anchors"),
++    "domino": ("block_size", "num_anchors"),
++    "dflash2": ("block_size", "num_anchors"),
++}
++
  _STANDALONE_TRAINING_LAYER_KEYS = {
      "dflash": "dflash_target_layer_ids",
      "dflash2": "dflash2_target_layer_ids",
-@@ -3707,16 +3716,65 @@ def _sync_standalone_export_error(
+@@ -3707,16 +3727,106 @@ def _sync_standalone_export_error(
      return failed
  
  
@@ -2313,6 +2721,47 @@ index 27107183c0dd2c19d27d02d1560a582e5c343d77..2101641df7360e31dd5cd9b3dc2e0646
 +    return {}
 +
 +
++def _active_runtime_metadata(
++    model: Any, runtime_keys: tuple[str, ...]
++) -> dict[str, int]:
++    """Read training-only integer knobs (block size, anchor count) from the model.
++
++    Unlike :func:`_active_loss_recipe` a partial result is useful: each knob is
++    independent, so a wrapper that exposes only some of them still contributes.
++    """
++
++    if not runtime_keys:
++        return {}
++    seen: set[int] = set()
++    pending = [model]
++    resolved: dict[str, int] = {}
++    while pending:
++        candidate = pending.pop(0)
++        if candidate is None or id(candidate) in seen:
++            continue
++        seen.add(id(candidate))
++        for key in runtime_keys:
++            if key in resolved:
++                continue
++            value = getattr(candidate, key, None)
++            if value is None:
++                continue
++            if isinstance(value, bool):
++                raise ValueError(f"{key} must be a positive integer, not a boolean")
++            try:
++                numeric = int(value)
++            except (TypeError, ValueError, OverflowError) as exc:
++                raise ValueError(f"{key} must be a positive integer") from exc
++            if numeric <= 0:
++                raise ValueError(f"{key} must be a positive integer")
++            resolved[key] = numeric
++        for attr in ("module", "_orig_mod", "draft_model"):
++            nested = getattr(candidate, attr, None)
++            if nested is not None:
++                pending.append(nested)
++    return resolved
++
++
  def _rewrite_standalone_block_runtime_config(
      trainer: DrafterBaseTrainer,
      checkpoint_path: str,
@@ -2330,15 +2779,18 @@ index 27107183c0dd2c19d27d02d1560a582e5c343d77..2101641df7360e31dd5cd9b3dc2e0646
      """
      backend_type = getattr(getattr(trainer, "backend", None), "model_type", None)
      if backend_type not in {"dflash", "dflash2", "dspark", "dsv4_dspark", "domino"}:
-@@ -3823,8 +3881,58 @@ def _rewrite_standalone_block_runtime_config(
+@@ -3823,8 +3933,82 @@ def _rewrite_standalone_block_runtime_config(
                      "layer id must be non-negative."
                  )
  
++    live_model = getattr(trainer, "model", None)
 +    recipe_keys = _LIVE_LOSS_RECIPE_KEYS.get(backend_type, ())
 +    active_loss_recipe = (
-+        _active_loss_recipe(getattr(trainer, "model", None), recipe_keys)
-+        if recipe_keys
-+        else {}
++        _active_loss_recipe(live_model, recipe_keys) if recipe_keys else {}
++    )
++    runtime_keys = _LIVE_RUNTIME_METADATA_KEYS.get(backend_type, ())
++    active_runtime_metadata = (
++        _active_runtime_metadata(live_model, runtime_keys) if runtime_keys else {}
 +    )
 +    dspark_variant_key = DSPARK_VARIANT_CONFIG_KEYS.get(backend_type)
 +    confidence_config = (
@@ -2351,11 +2803,26 @@ index 27107183c0dd2c19d27d02d1560a582e5c343d77..2101641df7360e31dd5cd9b3dc2e0646
 +        else {}
 +    )
 +    if dspark_variant_key:
-+        training_variant_fields = {
-+            key: deepcopy(training_config[key])
-+            for key in variant_alias_keys
-+            if key in training_config
-+        }
++        # The saved dedicated variant is written from the live draft config and
++        # is therefore more authoritative for runtime knobs than the flat config,
++        # which still carries source-checkpoint keys. Prefer it before falling
++        # back to the flat config.
++        training_variant_fields = {}
++        saved_variant = training_config.get(dspark_variant_key)
++        if isinstance(saved_variant, dict):
++            training_variant_fields.update(
++                {
++                    key: deepcopy(saved_variant[key])
++                    for key in variant_alias_keys
++                    if key in saved_variant
++                }
++            )
++        for key in variant_alias_keys:
++            if key not in training_variant_fields and key in training_config:
++                training_variant_fields[key] = deepcopy(training_config[key])
++        training_variant_fields.update(active_runtime_metadata)
++        if active_runtime_metadata:
++            training_config.update(active_runtime_metadata)
 +        sync_dspark_recipe(
 +            training_config,
 +            loss_recipe=active_loss_recipe,
@@ -2367,11 +2834,17 @@ index 27107183c0dd2c19d27d02d1560a582e5c343d77..2101641df7360e31dd5cd9b3dc2e0646
 +        resolved_variant = training_config.get(dspark_variant_key)
 +        if isinstance(resolved_variant, dict):
 +            training_variant_config = resolved_variant
-+    elif variant_child_key and active_loss_recipe:
-+        training_config.update(active_loss_recipe)
-+        _ensure_dict_child(training_config, variant_child_key).update(
-+            active_loss_recipe
-+        )
++    elif variant_child_key:
++        if active_loss_recipe:
++            training_config.update(active_loss_recipe)
++            _ensure_dict_child(training_config, variant_child_key).update(
++                active_loss_recipe
++            )
++        if active_runtime_metadata:
++            training_config.update(active_runtime_metadata)
++            _ensure_dict_child(training_config, variant_child_key).update(
++                active_runtime_metadata
++            )
 +    if dspark_variant_key or backend_type in {"domino", "dflash2"}:
 +        sync_dspark_dflash_recipe(training_config, active_loss_recipe)
 +    if recipe_keys and not active_loss_recipe:
@@ -2390,10 +2863,15 @@ index 27107183c0dd2c19d27d02d1560a582e5c343d77..2101641df7360e31dd5cd9b3dc2e0646
  
      runtime_config = source_runtime_config
      if runtime_config is None:
-@@ -3859,6 +3967,18 @@ def _rewrite_standalone_block_runtime_config(
+@@ -3859,6 +4043,23 @@ def _rewrite_standalone_block_runtime_config(
          else {}
      )
      _fill_if_missing(variant_config, training_config, variant_alias_keys)
++    if active_runtime_metadata:
++        # Runtime knobs are training-only and never architecture-critical, so the
++        # live values intentionally replace the source checkpoint's flat values.
++        runtime_config.update(active_runtime_metadata)
++        variant_config.update(active_runtime_metadata)
 +    if dspark_variant_key:
 +        sync_dspark_recipe(
 +            runtime_config,
@@ -2409,7 +2887,7 @@ index 27107183c0dd2c19d27d02d1560a582e5c343d77..2101641df7360e31dd5cd9b3dc2e0646
      if backend_type == "domino":
          variant_config["projector_type"] = str(
              training_config.get("projector_type", "domino") or "domino"
-@@ -3941,7 +4061,9 @@ def _rewrite_standalone_block_runtime_config(
+@@ -3941,7 +4142,9 @@ def _rewrite_standalone_block_runtime_config(
          if variant_child_key:
              variant_config["target_layer_ids"] = runtime_target_layer_ids
  

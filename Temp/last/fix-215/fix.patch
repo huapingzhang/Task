@@ -116,15 +116,15 @@ index af64022ef1713068ab328aa0d9145644d65d7441..94de5e0f1ba18da94918a195c2af0b54
      model = _small_dspark_training_model(distribution_loss_impl="fused")
  
 diff --git a/tests/integration/test_dsv4_dspark_trainer_backend.py b/tests/integration/test_dsv4_dspark_trainer_backend.py
-index 76bb722a2a87d0c512d86720c187097f7964f8b0..27215774a37d4dc59586900bf2bfb99131f08001 100644
+index 76bb722a2a87d0c512d86720c187097f7964f8b0..c6447683eb92c878f2087632af18a898f96df653 100644
 --- a/tests/integration/test_dsv4_dspark_trainer_backend.py
 +++ b/tests/integration/test_dsv4_dspark_trainer_backend.py
-@@ -311,23 +311,37 @@ def test_dsv4_draft_model_structure():
+@@ -311,23 +311,43 @@ def test_dsv4_draft_model_structure():
      assert len(model.layers) == 2
  
  
 -def test_dsv4_training_forward_backward_cpu():
-+def test_dsv4_compute_loss_with_concatenated_features_backward_cpu():
++def test_dsv4_compute_loss_with_concatenated_features_backward_cpu(monkeypatch):
      model = _tiny_training_model()
 +    backend = object.__new__(DSV4DSparkTrainerBackend)
 +    backend.config = SimpleNamespace(
@@ -145,8 +145,8 @@ index 76bb722a2a87d0c512d86720c187097f7964f8b0..27215774a37d4dc59586900bf2bfb991
 +        "input_ids": input_ids,
 +        "hidden_states": hidden_states,
 +        "loss_mask": loss_mask,
-+        "anchor_positions": torch.tensor([[0, 2]]),
-+        "block_keep_mask": torch.ones(1, 2, dtype=torch.bool),
++        "preselected_anchor_positions": torch.tensor([[0, 2]]),
++        "preselected_anchor_keep_mask": torch.ones(1, 2, dtype=torch.bool),
 +    }
  
 -    loss, accuracy, loss_pp, acc_pp, count_pp, diagnostics = model(
@@ -154,7 +154,12 @@ index 76bb722a2a87d0c512d86720c187097f7964f8b0..27215774a37d4dc59586900bf2bfb991
 -        hidden_states_list=hidden_states,
 -        loss_mask=loss_mask,
 -        lm_head_weight=lm_head,
--    )
++    def fail_sample(*args, **kwargs):
++        raise AssertionError("preselected anchors should bypass sampling")
++
++    monkeypatch.setattr(
++        DSparkTrainingModel, "_sample_anchor_positions", fail_sample
+     )
 +    result = backend.compute_loss(model, batch, 0)
 +    loss = result["total_local_ploss"]
  
@@ -167,7 +172,7 @@ index 76bb722a2a87d0c512d86720c187097f7964f8b0..27215774a37d4dc59586900bf2bfb991
      finite = [
          p.grad is not None and torch.isfinite(p.grad).all().item()
          for p in model.parameters()
-@@ -336,6 +350,34 @@ def test_dsv4_training_forward_backward_cpu():
+@@ -336,6 +356,34 @@ def test_dsv4_training_forward_backward_cpu():
      assert finite and all(finite)
  
  
@@ -203,7 +208,7 @@ index 76bb722a2a87d0c512d86720c187097f7964f8b0..27215774a37d4dc59586900bf2bfb991
      model = DSV4DSparkDraftModel(_tiny_dsv4_config())
      base_logits = torch.zeros(1, 1, 4, 128)
 diff --git a/verl_speco/backends/dspark_trainer_backend.py b/verl_speco/backends/dspark_trainer_backend.py
-index 490b8233347a10c7b75ecde7470b29849dc9125c..195702362a7d62407cb1a1125a7ee102ed674958 100644
+index 977ed3f6905b20b8cd8aff23b9bcd1f4c587137b..0f7a5ac94c42b75964c637d3be0b105d3be2cd22 100644
 --- a/verl_speco/backends/dspark_trainer_backend.py
 +++ b/verl_speco/backends/dspark_trainer_backend.py
 @@ -983,7 +983,7 @@ class DSparkTrainingModel(DFlashTrainingModel):
@@ -215,7 +220,7 @@ index 490b8233347a10c7b75ecde7470b29849dc9125c..195702362a7d62407cb1a1125a7ee102
          loss_mask: torch.Tensor,
          lm_head_weight: torch.Tensor,
          target_last_hidden_states: Optional[torch.Tensor] = None,
-@@ -2465,11 +2465,7 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
+@@ -2484,11 +2484,7 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
          if self.target_lm_head is None:
              raise ValueError("DSpark target_lm_head is not initialized")
  
@@ -227,8 +232,8 @@ index 490b8233347a10c7b75ecde7470b29849dc9125c..195702362a7d62407cb1a1125a7ee102
  
          target_norm_kwargs = {}
          if batch.get("last_hidden_state_norm") not in {
-@@ -2537,7 +2533,7 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
-                 anchor_kwargs[key] = batch[key]
+@@ -2558,7 +2554,7 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
+             target_norm_kwargs["capture_sample_coverage"] = True
          loss, accuracy, loss_pp, acc_pp, count_pp, diagnostics = model(
              input_ids=batch["input_ids"],
 -            hidden_states_list=hidden_states_list,
