@@ -1,0 +1,2012 @@
+OpenAI Codex v0.173.0
+--------
+workdir: /root/work/Task/17-pr-review-audit/worktrees/ci212
+model: deepseek-v4.1-flash
+provider: deepseek
+approval: never
+sandbox: danger-full-access
+reasoning effort: max
+reasoning summaries: none
+session id: 01a262f0-de23-72c2-8dc5-a83a4021e352
+--------
+user
+commit c8b4fa7
+exec
+/bin/bash -lc 'cd /root/work/Task/17-pr-review-audit/worktrees/ci212 && git log -1 --stat c8b4fa70fb19dd778e008584b20fc5a9bfb6c03e' in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ succeeded in 0ms:
+commit c8b4fa70fb19dd778e008584b20fc5a9bfb6c03e
+Author: zhanghuaping <zhanghuaping2@huawei.com>
+Date:   Fri Dec 11 02:30:30 2026 +0000
+
+    perf(trainer): reduce hidden-state sanitization peak memory
+    
+    Apply the PR change set on the current main baseline for final review and patch delivery.
+
+ tests/unit/test_step_overhead.py   | 358 +++++++++++++++++++++++++++++++++++++
+ verl_speco/trainer/base_trainer.py |  46 ++++-
+ 2 files changed, 399 insertions(+), 5 deletions(-)
+
+exec
+/bin/bash -lc 'cd /root/work/Task/17-pr-review-audit/worktrees/ci212 && git status && git log --oneline -5' in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ succeeded in 0ms:
+Not currently on any branch.
+nothing to commit, working tree clean
+c8b4fa7 perf(trainer): reduce hidden-state sanitization peak memory
+a079b42 Merge pull request #208 from ys2025-AI/fix/phase0-loss-normalization
+67c5721 Merge pull request #207 from ys2025-AI/fix/phase0-lk-nla
+bd3d997 fix(dpace): clip owned anchor supervision to the source sample
+a09d28e fix(lk): use log-probs for neg_log_overlap and guard subnormal NLA
+
+exec
+/bin/bash -lc 'cd /root/work/Task/17-pr-review-audit/worktrees/ci212 && git show c8b4fa70fb19dd778e008584b20fc5a9bfb6c03e -- tests/unit/test_step_overhead.py' in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ succeeded in 0ms:
+commit c8b4fa70fb19dd778e008584b20fc5a9bfb6c03e
+Author: zhanghuaping <zhanghuaping2@huawei.com>
+Date:   Fri Dec 11 02:30:30 2026 +0000
+
+    perf(trainer): reduce hidden-state sanitization peak memory
+    
+    Apply the PR change set on the current main baseline for final review and patch delivery.
+
+diff --git a/tests/unit/test_step_overhead.py b/tests/unit/test_step_overhead.py
+index 8c6706c..2b6c84e 100644
+--- a/tests/unit/test_step_overhead.py
++++ b/tests/unit/test_step_overhead.py
+@@ -133,6 +133,364 @@ def test_sanitizing_does_not_read_debug_counters_back_to_cpu(monkeypatch):
+     assert result["attention_mask"].tolist() == [[0., 1.]]
+ 
+ 
++@pytest.mark.parametrize(
++    "device,dtype",
++    [
++        ("cpu", torch.bfloat16),
++        ("cpu", torch.float16),
++        ("cpu", torch.float32),
++        ("cpu", torch.float64),
++        ("npu", torch.bfloat16),
++    ],
++)
++@pytest.mark.parametrize("clip_value", [None, 100.25])
++def test_hidden_row_sanitization_matches_full_precision_scan(device, dtype, clip_value):
++    if device == "npu":
++        pytest.importorskip("torch_npu")
++        if not torch.npu.is_available():
++            pytest.skip("Ascend NPU unavailable")
++
++    trainer, _ = _trainer()
++    trainer.rank = 0
++    features = torch.ones((2, 5, 2, 3), device=device, dtype=dtype).transpose(-1, -2)
++    features[0, 1, 0, 0] = float("nan")
++    features[0, 2, 1, 0] = float("inf")
++    features[0, 3, 0, 1] = float("-inf")
++    features[0, 4, 2, 0] = 102.0
++    features[1, 0, 0, 0] = -103.0
++    features[1, 1, 0, 0] = 100.25
++    features[1, 2, 1, 1] = -100.25
++    original = features.clone()
++    expected_bad = ~torch.isfinite(features).flatten(start_dim=2).all(dim=-1)
++    expected = torch.nan_to_num(features, nan=0.0, posinf=0.0, neginf=0.0)
++    if clip_value is not None:
++        expected_bad |= (
++            expected.float().abs().flatten(start_dim=2).amax(dim=-1) > clip_value
++        )
++        expected = expected.clamp(-clip_value, clip_value)
++
++    actual, actual_bad = trainer._sanitize_sequence_tensor(
++        features, "hidden_states", clip_value
++    )
++    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
++    torch.testing.assert_close(actual_bad, expected_bad)
++    torch.testing.assert_close(features, original, atol=0, rtol=0, equal_nan=True)
++
++
++@pytest.mark.parametrize("layout", ["contiguous", "transpose", "slice", "expand"])
++@pytest.mark.parametrize("clip_value", [None, 0.0, 1.0, 100.25])
++def test_hidden_row_sanitization_matches_legacy_for_layouts_and_thresholds(
++    layout, clip_value
++):
++    trainer, _ = _trainer()
++    trainer.rank = 0
++
++    base = torch.tensor(
++        [
++            [
++                [[float("nan"), 1.0, -2.0], [3.0, 100.25, -100.25]],
++                [[float("inf"), -float("inf"), 0.0], [10000.0, -10000.0, 1.0]],
++            ],
++            [
++                [[100.25, -100.25, 9.0], [-9.0, 0.0, 4.0]],
++                [[float("nan"), float("inf"), -float("inf")], [0.0, 0.0, 0.0]],
++            ],
++        ],
++        dtype=torch.float32,
++    )
++    features = {
++        "contiguous": base,
++        "transpose": base.transpose(-1, -2),
++        "slice": base[:, :, :, :2],
++        "expand": base[:, :, :, :1].expand(-1, -1, -1, 3),
++    }[layout]
++    original = features.clone()
++
++    old_bad = ~torch.isfinite(features).flatten(start_dim=2).all(dim=-1)
++    expected = torch.nan_to_num(features, nan=0.0, posinf=0.0, neginf=0.0)
++    if clip_value is not None:
++        old_bad |= (
++            expected.detach().float().abs().flatten(start_dim=2).amax(dim=-1)
++            > clip_value
++        )
++        expected = expected.clamp(-clip_value, clip_value)
++
++    actual, actual_bad = trainer._sanitize_sequence_tensor(
++        features, "hidden_states", clip_value
++    )
++    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
++    torch.testing.assert_close(actual_bad, old_bad)
++    torch.testing.assert_close(features, original, atol=0, rtol=0, equal_nan=True)
++
++
++@pytest.mark.parametrize("device", ["cpu", "npu"])
++def test_hidden_row_sanitization_bf16_production_width_noncontiguous(
++    device, monkeypatch
++):
++    if device == "npu":
++        pytest.importorskip("torch_npu")
++        if not torch.npu.is_available():
++            pytest.skip("Ascend NPU unavailable")
++    trainer, _ = _trainer()
++    trainer.rank = 0
++    features = torch.ones(
++        (1, 513, 6, 4096), device=device, dtype=torch.bfloat16
++    ).transpose(-1, -2)
++    assert features.numel() > 8 * 1024 * 1024
++    assert features.dim() > 3 and not features.is_contiguous()
++    features[0, 0, 0, 0] = float("nan")
++    features[0, 1, 2, 0] = float("inf")
++    features[0, 2, 4, 0] = -20000.0
++    features[0, 3, 1, 0] = 10000.0
++    features[0, 4, 3, 0] = -10000.0
++    features[0, 5, 5, 0] = 10000.0078125
++    original = features.clone()
++    expected_bad = ~torch.isfinite(features).flatten(start_dim=2).all(dim=-1)
++    expected = torch.nan_to_num(features, nan=0.0, posinf=0.0, neginf=0.0)
++    expected_bad |= expected.float().abs().flatten(start_dim=2).amax(dim=-1) > 1.0e4
++    expected = expected.clamp(-1.0e4, 1.0e4)
++
++    sanitized = torch.nan_to_num(features, nan=0.0, posinf=0.0, neginf=0.0)
++    sanitized_is_noncontiguous = not sanitized.is_contiguous()
++    if device == "cpu":
++        assert (
++            sanitized.flatten(start_dim=2).untyped_storage().data_ptr()
++            != sanitized.untyped_storage().data_ptr()
++        )
++    del sanitized
++    reductions = []
++    original_aminmax = torch.aminmax
++    original_amin, original_amax = torch.amin, torch.amax
++
++    def tracked_aminmax(*args, **kwargs):
++        reductions.append("aminmax")
++        return original_aminmax(*args, **kwargs)
++
++    def tracked_amin(*args, **kwargs):
++        reductions.append("amin")
++        return original_amin(*args, **kwargs)
++
++    def tracked_amax(*args, **kwargs):
++        reductions.append("amax")
++        return original_amax(*args, **kwargs)
++
++    monkeypatch.setattr(torch, "aminmax", tracked_aminmax)
++    monkeypatch.setattr(torch, "amin", tracked_amin)
++    monkeypatch.setattr(torch, "amax", tracked_amax)
++    actual, actual_bad = trainer._sanitize_sequence_tensor(
++        features, "hidden_states", 1.0e4
++    )
++    assert reductions == (
++        ["amin", "amax"] if sanitized_is_noncontiguous else ["aminmax"]
++    )
++    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
++    torch.testing.assert_close(actual_bad, expected_bad)
++    torch.testing.assert_close(features, original, atol=0, rtol=0, equal_nan=True)
++
++
++@pytest.mark.parametrize("device", ["cpu", "npu"])
++@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
++def test_hidden_row_sanitization_uses_large_tensor_path(device, dtype):
++    # Keep both the element count and flattened feature width above their
++    # gates so the allocation-reduced threshold path is exercised.
++    if device == "npu":
++        pytest.importorskip("torch_npu")
++        if not torch.npu.is_available():
++            pytest.skip("Ascend NPU unavailable")
++
++    trainer, _ = _trainer()
++    trainer.rank = 0
++    features = torch.ones((1, 257, 8, 4096), device=device, dtype=dtype).transpose(
++        -1, -2
++    )
++    assert features.numel() > 8 * 1024 * 1024
++    above_threshold = torch.nextafter(
++        torch.tensor(1.0e4, dtype=dtype), torch.tensor(float("inf"), dtype=dtype)
++    ).item()
++    features[0, 0, 0, 0] = float("nan")
++    features[0, 1, 0, 1] = float("inf")
++    features[0, 2, 0, 2] = -float("inf")
++    features[0, 3, 0, 3] = 10000.0078125
++    features[0, 4, 1, 0] = -10000.0078125
++    features[0, 5, 2, 0] = above_threshold
++    original = features.clone()
++
++    expected_bad = ~torch.isfinite(features).flatten(start_dim=2).all(dim=-1)
++    expected = torch.nan_to_num(features, nan=0.0, posinf=0.0, neginf=0.0)
++    expected_bad |= expected.float().abs().flatten(start_dim=2).amax(dim=-1) > 1.0e4
++    expected = expected.clamp(-1.0e4, 1.0e4)
++
++    actual, actual_bad = trainer._sanitize_sequence_tensor(
++        features, "hidden_states", 1.0e4
++    )
++    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
++    torch.testing.assert_close(actual_bad, expected_bad)
++    torch.testing.assert_close(features, original, atol=0, rtol=0, equal_nan=True)
++
++
++@pytest.mark.parametrize("feature_width", [1, 1024, 4095])
++def test_large_narrow_tensor_sanitization_retains_legacy_path(
++    monkeypatch, feature_width
++):
++    trainer, _ = _trainer()
++    trainer.rank = 0
++    token_rows = 8 * 1024 * 1024 // feature_width + 1
++    features = torch.ones((1, token_rows, feature_width), dtype=torch.bfloat16)
++    assert features.numel() > 8 * 1024 * 1024
++    features[0, 0, 0] = float("nan")
++    features[0, 1, 0] = 10001.0
++    features[0, 2, 0] = -10001.0
++    original = features.clone()
++
++    expected_bad = ~torch.isfinite(features).flatten(start_dim=2).all(dim=-1)
++    expected = torch.nan_to_num(features, nan=0.0, posinf=0.0, neginf=0.0)
++    expected_bad |= expected.float().abs().flatten(start_dim=2).amax(dim=-1) > 1.0e4
++    expected = expected.clamp(-1.0e4, 1.0e4)
++
++    def fail_large_tensor_path(*args, **kwargs):
++        pytest.fail("narrow features must retain the legacy reduction path")
++
++    monkeypatch.setattr(torch, "aminmax", fail_large_tensor_path)
++    actual, actual_bad = trainer._sanitize_sequence_tensor(
++        features, "hidden_states", 1.0e4
++    )
++    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
++    torch.testing.assert_close(actual_bad, expected_bad)
++    torch.testing.assert_close(features, original, atol=0, rtol=0, equal_nan=True)
++
++
++@pytest.mark.parametrize(
++    "dtype,token_rows,expect_aminmax",
++    [
++        (torch.bfloat16, 8 * 1024 * 1024 // 4096, False),
++        (torch.bfloat16, 8 * 1024 * 1024 // 4096 + 1, True),
++        (torch.float16, 8 * 1024 * 1024 // 4096, False),
++        (torch.float16, 8 * 1024 * 1024 // 4096 + 1, True),
++        (torch.float32, 8 * 1024 * 1024 // 4096 + 1, False),
++    ],
++)
++@pytest.mark.parametrize("device", ["cpu", "npu"])
++def test_large_tensor_sanitization_gate_boundaries(
++    device, dtype, token_rows, expect_aminmax, monkeypatch
++):
++    if device == "npu":
++        pytest.importorskip("torch_npu")
++        if not torch.npu.is_available():
++            pytest.skip("Ascend NPU unavailable")
++
++    trainer, _ = _trainer()
++    trainer.rank = 0
++    features = torch.ones((1, token_rows, 4096), device=device, dtype=dtype)
++    if expect_aminmax:
++        assert features.numel() > 8 * 1024 * 1024
++    else:
++        assert features.numel() <= 8 * 1024 * 1024 or dtype is torch.float32
++    features[0, 0, 0] = float("nan")
++    features[0, 1, 0] = 10001.0
++    features[0, 2, 0] = -10001.0
++    original = features.clone()
++
++    expected_bad = ~torch.isfinite(features).flatten(start_dim=2).all(dim=-1)
++    expected = torch.nan_to_num(features, nan=0.0, posinf=0.0, neginf=0.0)
++    expected_bad |= expected.float().abs().flatten(start_dim=2).amax(dim=-1) > 1.0e4
++    expected = expected.clamp(-1.0e4, 1.0e4)
++
++    original_aminmax = torch.aminmax
++    calls = 0
++
++    def tracked_aminmax(*args, **kwargs):
++        nonlocal calls
++        calls += 1
++        return original_aminmax(*args, **kwargs)
++
++    monkeypatch.setattr(torch, "aminmax", tracked_aminmax)
++    actual, actual_bad = trainer._sanitize_sequence_tensor(
++        features, "hidden_states", 1.0e4
++    )
++    assert (calls > 0) is expect_aminmax
++    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
++    torch.testing.assert_close(actual_bad, expected_bad)
++    torch.testing.assert_close(features, original, atol=0, rtol=0, equal_nan=True)
++
++
++@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
++def test_large_tensor_sanitization_preserves_gradients(dtype):
++    trainer, _ = _trainer()
++    trainer.rank = 0
++    features = torch.ones((2, 1025, 4096), dtype=dtype, requires_grad=True)
++    assert features.numel() > 8 * 1024 * 1024
++    above = torch.nextafter(
++        torch.tensor(10000.0, dtype=dtype),
++        torch.tensor(float("inf"), dtype=dtype),
++    ).item()
++    below = torch.nextafter(
++        torch.tensor(-10000.0, dtype=dtype),
++        torch.tensor(float("-inf"), dtype=dtype),
++    ).item()
++    assert abs(above) > 10000.0 and abs(below) > 10000.0
++    with torch.no_grad():
++        features[0, 0, 0] = float("nan")
++        features[1, 1, 1] = above
++        features[1, 2, 2] = below
++
++    reference = torch.nan_to_num(features, nan=0.0, posinf=0.0, neginf=0.0)
++    reference_bad = ~torch.isfinite(features).flatten(start_dim=2).all(dim=-1)
++    reference_bad |= (
++        reference.detach().float().abs().flatten(start_dim=2).amax(dim=-1) > 10000.0
++    )
++    # The sanitizer's contract is value clipping, not row-level loss masking.
++    # Those masks are applied by ``_mask_loss_for_bad_inputs`` afterward.
++    (expected_grad,) = torch.autograd.grad(
++        reference.clamp(-10000.0, 10000.0).sum(), features
++    )
++
++    sanitized, actual_bad = trainer._sanitize_sequence_tensor(
++        features, "hidden_states", 10000.0
++    )
++    torch.testing.assert_close(actual_bad, reference_bad)
++    (actual_grad,) = torch.autograd.grad(sanitized.sum(), features)
++    torch.testing.assert_close(actual_grad, expected_grad, atol=0, rtol=0)
++    assert actual_grad[1, 1, 1] == 0 and actual_grad[1, 2, 2] == 0
++
++
++def test_sanitization_preserves_gradients_for_trainable_inputs():
++    trainer, _ = _trainer()
++    trainer.rank = 0
++    features = torch.tensor([[[-101.0, 50.0, 100.0, float("nan")]]], requires_grad=True)
++    reference = torch.nan_to_num(features, nan=0.0, posinf=0.0, neginf=0.0).clamp(
++        -100.0, 100.0
++    )
++    (expected_grad,) = torch.autograd.grad(reference.sum(), features)
++
++    sanitized, _ = trainer._sanitize_sequence_tensor(features, "hidden_states", 100.0)
++    (actual_grad,) = torch.autograd.grad(sanitized.sum(), features)
++    torch.testing.assert_close(actual_grad, expected_grad, atol=0, rtol=0)
++
++
++@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
++def test_sanitization_preserves_nan_bit_patterns(dtype):
++    trainer, _ = _trainer()
++    trainer.rank = 0
++    bits = {
++        torch.bfloat16: (0x7FC1, 0xFFC1),
++        torch.float16: (0x7E01, 0xFE01),
++    }[dtype]
++    features = torch.ones((1, 2049, 4096), dtype=dtype)
++    assert features.numel() > 8 * 1024 * 1024
++    feature_bits = features.view(torch.uint16)
++    feature_bits[0, 0, :2] = torch.tensor(bits, dtype=torch.uint16)
++    original = feature_bits.clone()
++
++    sanitized, bad_rows = trainer._sanitize_sequence_tensor(
++        features, "hidden_states", 1.0e4
++    )
++
++    assert bad_rows[0, 0]
++    assert not bad_rows[0, 1:].any()
++    assert sanitized[0, 0, :2].tolist() == [0.0, 0.0]
++    torch.testing.assert_close(feature_bits, original, atol=0, rtol=0)
++
++
+ def _metrics_function():
+     path = ROOT / "verl_speco/trainer/draft_training_loop.py"
+     tree = ast.parse(path.read_text(encoding="utf-8"))
+
+exec
+/bin/bash -lc 'cd /root/work/Task/17-pr-review-audit/worktrees/ci212 && git show c8b4fa70fb19dd778e008584b20fc5a9bfb6c03e -- verl_speco/trainer/base_trainer.py' in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ succeeded in 0ms:
+commit c8b4fa70fb19dd778e008584b20fc5a9bfb6c03e
+Author: zhanghuaping <zhanghuaping2@huawei.com>
+Date:   Fri Dec 11 02:30:30 2026 +0000
+
+    perf(trainer): reduce hidden-state sanitization peak memory
+    
+    Apply the PR change set on the current main baseline for final review and patch delivery.
+
+diff --git a/verl_speco/trainer/base_trainer.py b/verl_speco/trainer/base_trainer.py
+index 470cf4f..e448f00 100644
+--- a/verl_speco/trainer/base_trainer.py
++++ b/verl_speco/trainer/base_trainer.py
+@@ -5184,11 +5184,47 @@ class DrafterBaseTrainer:
+         safe_tensor = torch.nan_to_num(tensor, nan=0.0, posinf=0.0, neginf=0.0)
+ 
+         if clip_value is not None:
+-            row_abs_max = (
+-                safe_tensor.detach().float().abs().flatten(start_dim=2).amax(dim=-1)
+-            )
+-            bad_rows = bad_rows | (row_abs_max > clip_value)
+-            safe_tensor = safe_tensor.clamp(min=-clip_value, max=clip_value)
++            small_tensor_limit = 8 * 1024 * 1024
++            small_feature_width_limit = 4096
++            feature_width = 1
++            for dimension in safe_tensor.shape[2:]:
++                feature_width *= dimension
++            if (
++                safe_tensor.dtype not in (torch.bfloat16, torch.float16)
++                or safe_tensor.numel() <= small_tensor_limit
++                or feature_width < small_feature_width_limit
++            ):
++                # Retain the original implementation for all other dtypes, for
++                # small tensors, and for long rows whose feature width is below
++                # the measured gain region.
++                row_abs_max = (
++                    safe_tensor.detach().float().abs().flatten(start_dim=2).amax(dim=-1)
++                )
++                bad_rows = bad_rows | (row_abs_max > clip_value)
++                safe_tensor = safe_tensor.clamp(min=-clip_value, max=clip_value)
++            else:
++                # Reduce in the input dtype so only per-row extrema are cast
++                # to FP32. BF16/FP16 values are exactly representable in FP32,
++                # so comparing the row extrema is equivalent to the legacy
++                # full-sized FP32 absolute-max scan after invalid values are
++                # replaced by nan_to_num.
++                detached = safe_tensor.detach()
++                reduce_dims = tuple(range(2, detached.dim()))
++                if len(reduce_dims) == 1 or detached.is_contiguous():
++                    row_min, row_max = torch.aminmax(
++                        detached.flatten(start_dim=2), dim=-1
++                    )
++                else:
++                    # Flattening can allocate a full-sized copy when the trailing
++                    # dimensions cannot be represented as a single strided dimension.
++                    row_min = torch.amin(detached, dim=reduce_dims)
++                    row_max = torch.amax(detached, dim=reduce_dims)
++                bad_rows |= (row_min.float() < -clip_value) | (
++                    row_max.float() > clip_value
++                )
++                # nan_to_num allocated this buffer, so clipping cannot modify
++                # the caller's data or an aliased reference payload.
++                safe_tensor.clamp_(min=-clip_value, max=clip_value)
+ 
+         if logger.isEnabledFor(logging.DEBUG):
+             dropped_rows = int(bad_rows.detach().sum().cpu().item())
+
+exec
+/bin/bash -lc 'cd /root/work/Task/17-pr-review-audit/worktrees/ci212 && sed -n 5130,5270p verl_speco/trainer/base_trainer.py' in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ succeeded in 0ms:
+            data_item["target_version"] = int(self.current_rl_step)
+            if batch.get("hidden_source") == "vllm_rollout":
+                # Keep source provenance distinct from the existing scheduler
+                # target-head key. Never infer one version from the other.
+                data_item["hidden_source"] = "vllm_rollout"
+                data_item["source_target_version"] = _batch_item_int(
+                    batch.get("target_version"), i
+                )
+                data_item["source_global_step"] = _batch_item_int(
+                    batch.get("global_step"), i
+                )
+                data_item["_speco_sample_id"] = _batch_item_value(
+                    batch.get("_speco_sample_id"), i
+                )
+                data_item["source_drafter_revision_min"] = _batch_item_int(
+                    batch.get("_speco_drafter_revision_min"), i
+                )
+                data_item["source_drafter_revision_max"] = _batch_item_int(
+                    batch.get("_speco_drafter_revision_max"), i
+                )
+            if self.use_data_buffer:
+                added = self.data_buffer.add_batch(data_item)
+
+            # 同步 collect_data (当前步训练直接使用)
+            else:
+                data_item["step"] = self.current_rl_step
+                self.collected_data.append(data_item)
+                added = True
+            accepted_any = True
+            if added:
+                self._mark_buffer_changed()
+        return accepted_any
+
+    def _get_hidden_state_clip_value(self) -> Optional[float]:
+        clip_value = self.config.rollout.drafter.training.get(
+            "hidden_state_clip_value", 1.0e4
+        )
+        if clip_value is None:
+            return None
+        clip_value = float(clip_value)
+        return clip_value if clip_value > 0 else None
+
+    def _sanitize_sequence_tensor(
+        self,
+        tensor: torch.Tensor,
+        name: str,
+        clip_value: Optional[float],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if tensor.dim() < 3:
+            raise ValueError(
+                f"{name} must have shape [batch, seq, ...], got {tuple(tensor.shape)}"
+            )
+
+        bad_rows = ~torch.isfinite(tensor).flatten(start_dim=2).all(dim=-1)
+        safe_tensor = torch.nan_to_num(tensor, nan=0.0, posinf=0.0, neginf=0.0)
+
+        if clip_value is not None:
+            small_tensor_limit = 8 * 1024 * 1024
+            small_feature_width_limit = 4096
+            feature_width = 1
+            for dimension in safe_tensor.shape[2:]:
+                feature_width *= dimension
+            if (
+                safe_tensor.dtype not in (torch.bfloat16, torch.float16)
+                or safe_tensor.numel() <= small_tensor_limit
+                or feature_width < small_feature_width_limit
+            ):
+                # Retain the original implementation for all other dtypes, for
+                # small tensors, and for long rows whose feature width is below
+                # the measured gain region.
+                row_abs_max = (
+                    safe_tensor.detach().float().abs().flatten(start_dim=2).amax(dim=-1)
+                )
+                bad_rows = bad_rows | (row_abs_max > clip_value)
+                safe_tensor = safe_tensor.clamp(min=-clip_value, max=clip_value)
+            else:
+                # Reduce in the input dtype so only per-row extrema are cast
+                # to FP32. BF16/FP16 values are exactly representable in FP32,
+                # so comparing the row extrema is equivalent to the legacy
+                # full-sized FP32 absolute-max scan after invalid values are
+                # replaced by nan_to_num.
+                detached = safe_tensor.detach()
+                reduce_dims = tuple(range(2, detached.dim()))
+                if len(reduce_dims) == 1 or detached.is_contiguous():
+                    row_min, row_max = torch.aminmax(
+                        detached.flatten(start_dim=2), dim=-1
+                    )
+                else:
+                    # Flattening can allocate a full-sized copy when the trailing
+                    # dimensions cannot be represented as a single strided dimension.
+                    row_min = torch.amin(detached, dim=reduce_dims)
+                    row_max = torch.amax(detached, dim=reduce_dims)
+                bad_rows |= (row_min.float() < -clip_value) | (
+                    row_max.float() > clip_value
+                )
+                # nan_to_num allocated this buffer, so clipping cannot modify
+                # the caller's data or an aliased reference payload.
+                safe_tensor.clamp_(min=-clip_value, max=clip_value)
+
+        if logger.isEnabledFor(logging.DEBUG):
+            dropped_rows = int(bad_rows.detach().sum().cpu().item())
+            if dropped_rows > 0:
+                logger.debug(
+                    f"[Rank {self.rank}] Sanitized {dropped_rows} drafter {name} rows with non-finite or clipped values"
+                )
+
+        return safe_tensor, bad_rows
+
+    def _mask_loss_for_bad_inputs(
+        self,
+        loss_mask: torch.Tensor,
+        bad_input_rows: torch.Tensor,
+        attention_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        ttt_length = 1
+        if getattr(self.backend, "model_type", None) == "eagle3":
+            ttt_length = int(self.config.rollout.drafter.training.get("ttt_length", 1))
+        ttt_length = max(1, ttt_length)
+
+        bad_target_rows = torch.zeros_like(bad_input_rows, dtype=torch.bool)
+        seq_len = bad_input_rows.size(1)
+        for offset in range(min(ttt_length, seq_len)):
+            if offset == 0:
+                bad_target_rows |= bad_input_rows
+            else:
+                bad_target_rows[:, offset:] |= bad_input_rows[:, : seq_len - offset]
+
+        if logger.isEnabledFor(logging.DEBUG):
+            masked_tokens = int(
+                ((loss_mask > 0) & bad_target_rows).detach().sum().cpu().item()
+            )
+            if masked_tokens > 0:
+                logger.debug(
+                    f"[Rank {self.rank}] Masked {masked_tokens} drafter targets due to bad input hidden rows"
+                )
+
+        loss_mask = loss_mask.masked_fill(bad_target_rows, 0.0)
+        attention_mask = attention_mask.masked_fill(bad_input_rows, 0)
+        return loss_mask, attention_mask
+
+    def _sanitize_training_batch(
+
+exec
+/bin/bash -lc 'cd /root/work/Task/17-pr-review-audit/worktrees/ci212 && sed -n 1,140p tests/unit/test_step_overhead.py' in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ succeeded in 0ms:
+# Copyright 2026 Bytedance Ltd. and/or its affiliates
+# Licensed under the Apache License, Version 2.0
+"""Execute production methods without the optional verl training stack."""
+import ast
+import asyncio
+import logging
+import time
+from contextlib import nullcontext
+from pathlib import Path
+from queue import Queue
+from threading import Event, current_thread, get_ident
+from types import SimpleNamespace
+from typing import Any, Optional, cast
+
+import pytest
+import torch
+
+from verl_speco.trainer.standalone_batch_finalize import AsyncBatchFinalizer
+from verl_speco.trainer.tq_retry import retry_io
+from verl_speco.trainer.tq_sample_source import TQFeatureDataLoader, TQPrefetchIterator
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def _trainer():
+    path = ROOT / "verl_speco/trainer/base_trainer.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "DrafterBaseTrainer")
+    names = {
+        "_pack_training_diagnostics", "_accumulate_training_diagnostics", "_summarize_step_metrics",
+        "_record_dflash_training_metrics",
+        "_reduce_training_metric", "_reduce_loss_statistics", "_reduce_loss_metrics",
+        "_reduce_standalone_step_statistics", "_training_step_on_batch", "_clip_training_grad_norm",
+        "_sanitize_sequence_tensor", "_mask_loss_for_bad_inputs", "_sanitize_training_batch",
+    }
+    cls.bases = []
+    cls.body = [n for n in cls.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in names]
+    calls = []
+
+    def reduce(value, group=None):
+        calls.append((group, value.dtype))
+        value.mul_(2)
+
+    namespace = dict(torch=torch, logging=logging, logger=logging.getLogger("overhead-test"),
+                     Any=Any, Optional=Optional, cast=cast, time=time, device_name="cpu",
+                     dist=SimpleNamespace(all_reduce=reduce))
+    constants = [n for n in tree.body if isinstance(n, ast.Assign)
+                 and any(isinstance(t, ast.Name) and t.id in {"_VAT_METRIC_KEYS", "_OPD_METRIC_KEYS"} for t in n.targets)]
+    exec(compile(ast.Module(body=[*constants, cls], type_ignores=[]), str(path), "exec"), namespace)
+    trainer = namespace[cls.name]()
+    trainer._training_metric_sums, trainer._training_metric_steps = {}, 0
+    trainer.training_device_mesh = None
+    trainer._get_sp_group = lambda: "sp"
+    trainer._get_dp_group = lambda: "dp"
+    trainer._get_sp_world_size = trainer._get_dp_world_size = lambda: 2
+    trainer._block_drafter_metric_prefix = lambda: "dspark"
+    return trainer, calls
+
+
+@pytest.mark.parametrize("dtype,expected_calls", [(torch.float32, 2), (torch.float64, 4)])
+def test_combined_statistics_preserve_values_groups_and_precision(dtype, expected_calls):
+    legacy, legacy_calls = _trainer()
+    combined, calls = _trainer()
+    values = [torch.tensor(v, dtype=dtype, requires_grad=True) for v in (2., 3., 5.)]
+    data = dict(zip(("total_local_vloss", "total_local_ploss", "local_num_tokens"), values))
+    data["diagnostics"] = {"correct_count": torch.tensor(2.),
+                           "loss_sum_per_position": torch.tensor([1., 2., 3.])}
+    legacy._record_dflash_training_metrics(data)
+    expected = legacy._reduce_loss_metrics(*values)
+    result = combined._reduce_standalone_step_statistics(data)
+    assert len(legacy_calls) == 4 and len(calls) == expected_calls
+    assert [group for group, _ in calls] == ["sp", "dp"] * (expected_calls // 2)
+    assert result[3] == expected[3] == 4
+    for actual, old in zip(result[:3], expected[:3]):
+        assert actual.dtype == dtype and not actual.requires_grad
+        torch.testing.assert_close(actual, old)
+    assert combined._training_metric_steps == legacy._training_metric_steps == 1
+    assert combined._training_metric_sums == legacy._training_metric_sums
+
+
+def test_combined_statistics_preserve_actual_optimizer_update():
+    trainers = [_trainer()[0], _trainer()[0]]
+    for index, trainer in enumerate(trainers):
+        trainer.model = torch.nn.Linear(2, 1, bias=False)
+        with torch.no_grad():
+            trainer.model.weight.fill_(0.25)
+        trainer.optimizer = torch.optim.SGD(trainer.model.parameters(), lr=0.01)
+        trainer.lr_scheduler = None
+        trainer.training_steps = trainer.optimizer_steps_total = 0
+        trainer.combine_standalone_metrics = bool(index)
+        trainer._ulysses_group_context = nullcontext
+        trainer.record_training_timing = lambda *args: None
+        trainer._is_checkpoint_leader = lambda: False
+        # EP helpers are out of scope for this AST-extracted harness.
+        trainer._is_ep_active = lambda: False
+        trainer._sync_non_expert_grads = lambda: None
+
+        def compute_loss(model, batch, pad):
+            loss = model(batch["hidden_states"]).float().square().sum()
+            return {"total_local_vloss": loss, "total_local_ploss": loss * 0,
+                    "local_num_tokens": torch.tensor(3.), "v_weight": 1., "p_weight": 0.,
+                    "diagnostics": {"ce_loss_sum": loss.detach(), "correct_count": torch.tensor(2.)}}
+
+        trainer.backend = SimpleNamespace(model_type="dspark", compute_loss=compute_loss,
+                                          enable_standalone_training_metrics=True)
+        for step in range(3):
+            assert asyncio.run(trainer._training_step_on_batch({"hidden_states": torch.ones(3, 2)}, step))
+    torch.testing.assert_close(trainers[0].model.weight, trainers[1].model.weight, rtol=0, atol=0)
+    assert trainers[0]._training_metric_sums == trainers[1]._training_metric_sums
+
+
+def test_sanitizing_does_not_read_debug_counters_back_to_cpu(monkeypatch):
+    trainer, _ = _trainer()
+    trainer.backend = SimpleNamespace(model_type="dspark")
+    trainer._get_hidden_state_clip_value = lambda: None
+    trainer.rank = 0
+    batch = {"hidden_states": torch.tensor([[[float("nan"), 1.], [2., 3.]]]),
+             "target_last_hidden_states": torch.tensor([[[1., 1.], [float("inf"), 2.]]]),
+             "loss_mask": torch.ones(1, 2), "attention_mask": torch.ones(1, 2)}
+    logger = logging.getLogger("overhead-test")
+    monkeypatch.setattr(logger, "isEnabledFor", lambda level: False)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("DEBUG counters must not synchronize with CPU when DEBUG is disabled")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.Tensor, "cpu", forbidden)
+        patch.setattr(torch.Tensor, "item", forbidden)
+        result = trainer._sanitize_training_batch(batch)
+    assert torch.isfinite(result["hidden_states"]).all()
+    assert torch.isfinite(result["target_last_hidden_states"]).all()
+    assert result["loss_mask"].tolist() == [[0., 0.]]
+    assert result["attention_mask"].tolist() == [[0., 1.]]
+
+
+@pytest.mark.parametrize(
+    "device,dtype",
+    [
+        ("cpu", torch.bfloat16),
+        ("cpu", torch.float16),
+
+exec
+/bin/bash -lc 'cd /root/work/Task/17-pr-review-audit/worktrees/ci212 && python -c "
+import torch
+t=torch.ones(2,requires_grad=True)
+s=torch.nan_to_num(t,nan=0.0,posinf=0.0,neginf=0.0)
+print(s is t, s.data_ptr()==t.data_ptr())
+"' in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ exited 127 in 0ms:
+/bin/bash: line 1: python: command not found
+
+exec
+/bin/bash -lc 'cd /root/work/Task/17-pr-review-audit/worktrees/ci212 && timeout 900 python -m pytest tests/unit/test_step_overhead.py -x -q 2>&1 | tail -40' in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ succeeded in 0ms:
+timeout: failed to run command ‘python’: No such file or directory
+
+exec
+/bin/bash -lc 'cd /root/work/Task/17-pr-review-audit/worktrees/ci212 && which python3 uv 2>&1; ls .venv/bin 2>/dev/null | head' in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ succeeded in 0ms:
+/usr/bin/python3
+
+exec
+/bin/bash -lc 'cd /root/work/Task/17-pr-review-audit/worktrees/ci212 && python3 -c "import torch; print(torch.__version__)" 2>&1 | tail -3' in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ succeeded in 0ms:
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+ModuleNotFoundError: No module named 'torch'
+
+exec
+/bin/bash -lc 'cd /root/work/Task/17-pr-review-audit/worktrees/ci212 && grep -rn "_sanitize_sequence_tensor" --include=*.py | head -30' in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ succeeded in 0ms:
+tests/unit/test_standalone_final_norm.py:200:        "_stage_standalone_cpu_batch", "_sanitize_training_batch", "_sanitize_sequence_tensor",
+tests/unit/test_step_overhead.py:34:        "_sanitize_sequence_tensor", "_mask_loss_for_bad_inputs", "_sanitize_training_batch",
+tests/unit/test_step_overhead.py:172:    actual, actual_bad = trainer._sanitize_sequence_tensor(
+tests/unit/test_step_overhead.py:218:    actual, actual_bad = trainer._sanitize_sequence_tensor(
+tests/unit/test_step_overhead.py:280:    actual, actual_bad = trainer._sanitize_sequence_tensor(
+tests/unit/test_step_overhead.py:323:    actual, actual_bad = trainer._sanitize_sequence_tensor(
+tests/unit/test_step_overhead.py:354:    actual, actual_bad = trainer._sanitize_sequence_tensor(
+tests/unit/test_step_overhead.py:407:    actual, actual_bad = trainer._sanitize_sequence_tensor(
+tests/unit/test_step_overhead.py:447:    sanitized, actual_bad = trainer._sanitize_sequence_tensor(
+tests/unit/test_step_overhead.py:465:    sanitized, _ = trainer._sanitize_sequence_tensor(features, "hidden_states", 100.0)
+tests/unit/test_step_overhead.py:484:    sanitized, bad_rows = trainer._sanitize_sequence_tensor(
+verl_speco/trainer/base_trainer.py:5172:    def _sanitize_sequence_tensor(
+verl_speco/trainer/base_trainer.py:5290:        hidden_states, bad_input_rows = self._sanitize_sequence_tensor(
+verl_speco/trainer/base_trainer.py:5301:            target_tensor, bad_target_rows = self._sanitize_sequence_tensor(
+
+exec
+/bin/bash -lc 'cd /root/work/Task/17-pr-review-audit/worktrees/ci212 && ls && cat pyproject.toml 2>/dev/null | head -60' in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ succeeded in 0ms:
+AGENTS.md
+LICENSE
+README.md
+REQUIRED_VERL.txt
+ci
+docker
+docs
+examples
+pyproject.toml
+tests
+tools
+verl_speco
+[build-system]
+requires = ["setuptools>=68", "wheel", "setuptools-scm>=8"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "verl-speco"
+dynamic = ["version"]
+description = "Speculative decoding co-training extensions for verl"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { file = "LICENSE" }
+authors = [{ name = "verl-SpeCo contributors" }]
+dependencies = [
+    "hydra-core>=1.3.2,<1.4",
+    "omegaconf>=2.3.0,<2.4",
+    "packaging>=24",
+]
+
+[project.optional-dependencies]
+transfer-queue = ["TransferQueue==0.1.10"]
+
+[project.urls]
+Repository = "https://github.com/verl-project/verl-SpeCo"
+
+[project.scripts]
+verl-speco = "verl_speco.main:main"
+verl-speco-standalone-data-generate = "verl_speco.standalone_data_generate:main"
+verl-speco-draft-train = "verl_speco.draft_train_launcher:main"
+verl-speco-inspect-features = "verl_speco.inspect_feature_store:main"
+verl-speco-tq-owner = "verl_speco.tq_owner:main"
+verl-speco-convert-speculators-dflash2 = "verl_speco.convert_speculators_dflash2:main"
+
+[tool.setuptools_scm]
+version_file = "verl_speco/_version.py"
+parentdir_prefix_version = "verl-SpeCo-"
+
+[tool.setuptools.packages.find]
+include = ["verl_speco*"]
+
+[tool.setuptools.package-data]
+verl_speco = ["config/*.yaml"]
+
+[tool.mypy]
+python_version = "3.10"
+ignore_missing_imports = true
+
+exec
+/bin/bash -lc 'cd /root/work/Task/17-pr-review-audit/worktrees/ci212 && git log --oneline -3 c8b4fa70fb19dd778e008584b20fc5a9bfb6c03e~1 && grep -rn "nan_to_num" --include=*.py verl_speco | head -20' in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ succeeded in 0ms:
+a079b42 Merge pull request #208 from ys2025-AI/fix/phase0-loss-normalization
+67c5721 Merge pull request #207 from ys2025-AI/fix/phase0-lk-nla
+bd3d997 fix(dpace): clip owned anchor supervision to the source sample
+verl_speco/backends/dspark_trainer_backend.py:1176:                aligned_target_hidden = torch.nan_to_num(
+verl_speco/backends/dspark_trainer_backend.py:1283:            dummy_hidden = torch.nan_to_num(
+verl_speco/backends/dspark_trainer_backend.py:1305:                        torch.nan_to_num(dummy_bias, nan=0.0, posinf=0.0, neginf=0.0)
+verl_speco/backends/dspark_trainer_backend.py:1318:                            torch.nan_to_num(
+verl_speco/backends/eagle3_trainer_backend.py:82:            hidden_states = torch.nan_to_num(
+verl_speco/backends/target_hidden.py:66:        hidden = torch.nan_to_num(hidden, nan=0.0, posinf=0.0, neginf=0.0)
+verl_speco/models/dsv4_dspark/backbone/moe_ep.py:64:            g = torch.nan_to_num(g, nan=0.0, posinf=0.0, neginf=0.0)
+verl_speco/models/dsv4_dspark/backbone/moe_grouped_gemm.py:106:        dx = torch.nan_to_num(dx, nan=0.0, posinf=0.0, neginf=0.0)
+verl_speco/models/dsv4_dspark/backbone/moe_grouped_gemm.py:107:        dw = torch.nan_to_num(dw, nan=0.0, posinf=0.0, neginf=0.0)
+verl_speco/producer/hidden_states_store.py:442:                    sanitized = torch.nan_to_num(
+verl_speco/trainer/base_trainer.py:5184:        safe_tensor = torch.nan_to_num(tensor, nan=0.0, posinf=0.0, neginf=0.0)
+verl_speco/trainer/base_trainer.py:5210:                # replaced by nan_to_num.
+verl_speco/trainer/base_trainer.py:5225:                # nan_to_num allocated this buffer, so clipping cannot modify
+verl_speco/trainer/base_trainer.py:5283:        loss_mask = torch.nan_to_num(
+verl_speco/trainer/base_trainer.py:5320:            next_mask = torch.nan_to_num(
+verl_speco/trainer/base_trainer.py:5334:            label_mask = torch.nan_to_num(
+
+exec
+/bin/bash -lc 'cd /root/work/Task/17-pr-review-audit/worktrees/ci212 && sed -n 5270,5360p verl_speco/trainer/base_trainer.py' in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ succeeded in 0ms:
+    def _sanitize_training_batch(
+        self, batch: dict[str, torch.Tensor]
+    ) -> dict[str, torch.Tensor]:
+        clip_value = self._get_hidden_state_clip_value()
+
+        # Capture per-sample context lengths before bad-input masking zeroes
+        # rows in ``attention_mask``; label sequences may add one trailing row.
+        label_context_lengths = (
+            batch["attention_mask"].sum(dim=1).to(dtype=torch.long)
+            if "label_mask" in batch
+            else None
+        )
+
+        loss_mask = torch.nan_to_num(
+            batch["loss_mask"].float(), nan=0.0, posinf=0.0, neginf=0.0
+        )
+        batch["loss_mask"] = torch.where(
+            loss_mask > 0, torch.ones_like(loss_mask), torch.zeros_like(loss_mask)
+        )
+
+        hidden_states, bad_input_rows = self._sanitize_sequence_tensor(
+            batch["hidden_states"], "hidden_states", clip_value
+        )
+        batch["hidden_states"] = hidden_states
+        batch["loss_mask"], batch["attention_mask"] = self._mask_loss_for_bad_inputs(
+            batch["loss_mask"], bad_input_rows, batch["attention_mask"]
+        )
+
+        for target_key in ("target", "last_hidden_states", "target_last_hidden_states"):
+            if target_key not in batch:
+                continue
+            target_tensor, bad_target_rows = self._sanitize_sequence_tensor(
+                batch[target_key], target_key, clip_value
+            )
+            batch[target_key] = target_tensor
+            if logger.isEnabledFor(logging.DEBUG):
+                masked_tokens = int(
+                    ((batch["loss_mask"] > 0) & bad_target_rows)
+                    .detach()
+                    .sum()
+                    .cpu()
+                    .item()
+                )
+                if masked_tokens > 0:
+                    logger.debug(
+                        f"[Rank {self.rank}] Masked {masked_tokens} drafter targets due to bad {target_key} rows"
+                    )
+            batch["loss_mask"] = batch["loss_mask"].masked_fill(bad_target_rows, 0.0)
+
+        if "next_token_loss_mask" in batch:
+            next_mask = torch.nan_to_num(
+                batch["next_token_loss_mask"].float(),
+                nan=0.0,
+                posinf=0.0,
+                neginf=0.0,
+            )
+            next_mask = torch.where(
+                next_mask > 0, torch.ones_like(next_mask), torch.zeros_like(next_mask)
+            )
+            batch["next_token_loss_mask"] = next_mask * batch["loss_mask"]
+
+        if "label_mask" in batch:
+            # ``label_mask`` weights the drafter loss: gate context labels by
+            # their own column and tail labels by the last context row.
+            label_mask = torch.nan_to_num(
+                batch["label_mask"].float(), nan=0.0, posinf=0.0, neginf=0.0
+            )
+            label_mask = torch.where(
+                label_mask > 0,
+                torch.ones_like(label_mask),
+                torch.zeros_like(label_mask),
+            )
+            context_loss_mask = batch["loss_mask"]
+            num_context_cols = int(context_loss_mask.size(1))
+            label_len = int(label_mask.size(1))
+            context_lengths = cast(torch.Tensor, label_context_lengths)
+            for row in range(label_mask.size(0)):
+                ctx_len = min(
+                    int(context_lengths[row].item()), num_context_cols, label_len
+                )
+                label_mask[row, :ctx_len] = (
+                    label_mask[row, :ctx_len] * context_loss_mask[row, :ctx_len]
+                )
+                if label_len > ctx_len:
+                    label_mask[row, ctx_len:] = (
+                        label_mask[row, ctx_len:] * context_loss_mask[row, ctx_len - 1]
+                    )
+            batch["label_mask"] = label_mask
+
+        return batch
+
+
+exec
+/bin/bash -lc 'cd /root/work/Task/17-pr-review-audit/worktrees/ci212 && find . -name "AGENTS*.md" -o -name "*AGENT*.md" | head -20; echo ---; ls ci; echo ---; cat AGENTS.md | head -40' in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ succeeded in 0ms:
+./AGENTS.md
+---
+README.md
+check_result.py
+comment_cases.json
+manual_examples.json
+online_smoke_profile.json
+pr_comments.cjs
+pr_target.cjs
+prepare_npu_models.py
+requirements-ci.txt
+requirements-unit.txt
+run_example_test.sh
+run_manual_example.py
+verify_checkouts.py
+---
+# Agent Instructions for verl
+
+> These instructions apply to **all** AI-assisted contributions to `verl-project/verl`.
+> Breaching these guidelines can result in automatic banning.
+
+## 1. Contribution Policy (Mandatory)
+
+### Duplicate-work checks
+
+Before proposing a PR, run these checks:
+
+```bash
+gh issue view <issue_number> --repo verl-project/verl --comments
+gh pr list --repo verl-project/verl --state open --search "<issue_number> in:body"
+gh pr list --repo verl-project/verl --state open --search "<short area keywords>"
+```
+
+- If an open PR already addresses the same fix, do not open another.
+- If your approach is materially different, explain the difference in the issue.
+
+### No low-value busywork PRs
+
+Do not open one-off PRs for tiny edits (single typo, isolated style change, one mutable default, etc.). Mechanical cleanups are acceptable only when bundled with substantive work.
+
+### Accountability
+
+- Pure code-agent PRs are **not allowed**. A human submitter must understand and defend the change end-to-end.
+- The submitting human must review every changed line and run relevant tests.
+- PR descriptions for AI-assisted work **must** include:
+  - Why this is not duplicating an existing PR.
+  - Test commands run and results.
+  - Clear statement that AI assistance was used.
+
+### Fail-closed behavior
+
+If work is duplicate/trivial busywork, **do not proceed**. Return a short explanation of what is missing.
+
+---
+
+## 2. Development Workflow
+
+ERROR: Reconnecting... 1/5
+exec
+/bin/bash -lc 'cd /root/work/Task/17-pr-review-audit/worktrees/ci212 && cat ci/requirements-unit.txt; echo ---; sed -n 1,60p ci/README.md' in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ succeeded in 0ms:
+# CPU unit-suite dependencies; torch is installed from the CPU wheel index.
+ray
+peft
+tensordict
+transformers
+numpy
+pydantic
+datasets
+pyarrow
+safetensors
+pillow
+scipy
+psutil
+torchdata
+# Native V1 trainer import chain: profiler, tracking, and tensor reshaping.
+codetiming
+orjson
+einops
+cachetools
+fastapi
+uvicorn
+httpx
+# Upstream verl's reward loop imports this when loading main_ppo.
+aiohttp
+---
+# CI layers
+
+The repository uses five CI workflow layers:
+
+- `cpu_unit_tests.yml`: required PR checks without installing this repository or using accelerator runtimes.
+- `gpu_drafter_training_smoke.yml`: manual-only standalone drafter training smoke tests on GPU.
+- `npu_vllm_unit_tests.yml`: PR, push, and manual NPU EAGLE3, DFlash and DSpark examples.
+- `examples_e2e_manual.yml`: unified GPU/NPU manual entry for all 21 example scripts, automatically routed to its runner.
+- `pr_e2e_comments.yml`: PR comment requests and maintainer approval for the unified manual entry.
+
+The hardware workflows require self-hosted runner labels:
+
+- GPU: `self-hosted`, `linux`, `x64`, `gpu`
+- NPU vLLM and manual NPU end-to-end examples: `linux-aarch64-a2b3-8` (8 Ascend 910B3 devices)
+
+The NPU vLLM workflow targets an 8-card NPU runner by default and sets
+`SPECO_ACCELERATOR_COUNT=8` unless the GitHub environment variable or manual
+workflow input overrides it.
+
+NPU vLLM pull requests and pushes to `main` run three example lanes:
+
+- FSDP2 + EAGLE3
+- FSDP2 + DFlash
+- FSDP2 + DSpark
+
+The three example jobs start without a prerequisite smoke job. They run one at
+a time (`max-parallel: 1`); a failure does not cancel the other examples.
+NPU standalone EAGLE1/EAGLE2 training has no dedicated workflow for now.
+Megatron + EAGLE3 runs through `examples_e2e_manual.yml` by selecting
+`examples/run_qwen3-4b_actor_megatron_drafter_eagle3_vllm_npu.sh`;
+provide compatible 4B model paths in `environment_json`.
+
+NPU trigger paths list the example runner, result checker, and shared profile
+explicitly; changes only to CPU CI requirements do not trigger NPU tests.
+Online GPU and NPU examples upload result JSON, combined stdout/stderr logs, and elapsed-time/
+exit-code JSON even on failure. `pipefail` preserves example failure through
+`tee`. These timings cover the example and its result check; container startup
+is outside this measurement. Existing per-step metrics provide training and
+publication timings. Initialization substages are not separately instrumented.
+
+NPU SGLang remains manual-only through `examples_e2e_manual.yml`; select a
+compatible runtime image and verify the model cache. No NPU runs are scheduled.
+
+Online GPU and NPU example runs clear their result file before launch and write versioned JSON
+via `SPECO_CI_RESULT_PATH`. Training lanes require a completed run, at least one
+successful optimizer step and publication, and no activation, training, or
+worker-consistency failures. Worker errors retain their type and message across
+retries. Generation-only lanes require a completed run with a logged training
+iteration and do not require drafter training or publication. Missing or malformed
+results fail closed. Result artifacts upload even on failure; initialization
+failures before `fit()` produce no result and cannot pass. Publication runs
+synchronously by default; enable async publication only with an appropriate
+completion check. The contract does not inspect arbitrary log text.
+
+Online drafter training is enabled for all NPU vLLM drafters. The EAGLE3 job
+sets `SPECO_EAGLE3_DISABLE_TORCH_COMPILE=true` to avoid the EAGLE3 NPU
+`torch.compile` training path that can fail with Ascend vector-core exceptions,
+while still exercising online drafter collect/train/publish in CI.
+
+Like verl's CI, the hardware workflows assume the runner image has the runtime
+
+exec
+/bin/bash -lc 'ls /usr/lib/python3/dist-packages 2>/dev/null | head; find / -maxdepth 4 -name "torch" -type d 2>/dev/null | head; ls /opt 2>/dev/null' in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ succeeded in 6805ms:
+PyYAML-5.4.1.egg-info
+Pygments-2.11.2.egg-info
+_yaml
+pkg_resources
+pygments
+yaml
+xlb-multi-tmux-plugin
+
+exec
+/bin/bash -lc 'cd /root/work/Task/17-pr-review-audit/worktrees/ci212 && cat REQUIRED_VERL.txt; echo ---; grep -rn "torch" pyproject.toml ci/*.yml 2>/dev/null | head -20; ls .github/workflows 2>/dev/null' in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ succeeded in 0ms:
+VERL_BASE_BRANCH=release/v0.8.0
+VERL_BASE_VERSION=0.8.0
+SUPPORTED_VERL_BASE_BRANCHES=release/v0.8.0,release/v0.9.0
+SUPPORTED_VERL_BASE_VERSIONS=0.8.0,0.9.0
+V1_VERL_VERSION_SPEC=>=0.10,<1
+V1_VERL_TESTED_COMMIT=499cbe6d3a741de605c6aaf495c4bd13c1ac1fff
+VERL_SOURCE_MODIFICATIONS_ALLOWED=false
+REQUIRES=import verl only
+COMPATIBILITY_POLICY=warn by default
+STRICT_MODE=VERL_SPECO_STRICT_VERL=1
+ENTRYPOINT=python -m verl_speco.main
+---
+cpu_unit_tests.yml
+docker-build-ascend-a3.yml
+examples_e2e_manual.yml
+gpu_drafter_training_smoke.yml
+npu_vllm_unit_tests.yml
+pr_e2e_comments.yml
+pre-commit.yml
+release.yml
+
+exec
+/bin/bash -lc 'curl -s https://raw.githubusercontent.com/pytorch/pytorch/v2.5.1/aten/src/ATen/native/TensorCompare.cpp | grep -n "nan_to_num" -A 40 | head -120' in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ succeeded in 683ms:
+exec
+/bin/bash -lc 'curl -s "https://raw.githubusercontent.com/pytorch/pytorch/v2.5.1/aten/src/ATen/native/TensorCompare.cpp" | grep -n "nan_to_num" | head -20' in /root/work/Task/17-pr-review-audit/worktrees/ci212
+exec
+/bin/bash -lc 'curl -s "https://raw.githubusercontent.com/pytorch/pytorch/v2.5.1/aten/src/ATen/native/cuda/TensorCompare.cu" | grep -n "nan_to_num" -A 20 | head -60' in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ succeeded in 313ms:
+ succeeded in 588ms:
+exec
+/bin/bash -lc "curl -sS -o /tmp/t.cpp -w \"%{http_code}\\n\" \"https://raw.githubusercontent.com/pytorch/pytorch/main/aten/src/ATen/native/TensorCompare.cpp\"; head -5 /tmp/t.cpp" in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ succeeded in 585ms:
+200
+#include <limits>
+#define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+#include <ATen/Dispatch.h>
+#include <ATen/Dispatch_v2.h>
+#include <ATen/ScalarOps.h>
+
+exec
+/bin/bash -lc 'grep -n "nan_to_num" /tmp/t.cpp | head' in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ succeeded in 0ms:
+exec
+/bin/bash -lc 'curl -sS "https://api.github.com/search/code?q=nan_to_num_impl+repo:pytorch/pytorch" | head -40' in /root/work/Task/17-pr-review-audit/worktrees/ci212
+exec
+/bin/bash -lc 'for f in TensorFactories.cpp TensorCompareKernel.cpp; do for d in cpu cuda; do echo "== $d/$f"; curl -sS -o /tmp/x.cpp -w "%{http_code}'"\\n\" \"https://raw.githubusercontent.com/pytorch/pytorch/main/aten/src/ATen/native/"'$d/$f"; grep -n "nan_to_num" /tmp/x.cpp | head -5; done; done' in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ succeeded in 440ms:
+{
+  "message": "Requires authentication",
+  "documentation_url": "https://docs.github.com/rest",
+  "status": "401"
+}
+ succeeded in 2710ms:
+== cpu/TensorFactories.cpp
+404
+== cuda/TensorFactories.cpp
+404
+== cpu/TensorCompareKernel.cpp
+200
+== cuda/TensorCompareKernel.cpp
+404
+
+exec
+/bin/bash -lc 'curl -sS "https://raw.githubusercontent.com/pytorch/pytorch/main/aten/src/ATen/native/TensorCompare.cpp" | grep -n "nan_to_num" -i | head; echo ===; curl -sS "https://raw.githubusercontent.com/pytorch/pytorch/main/aten/src/ATen/native/TensorCompare.cpp" | grep -n "clamp" | head' in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ succeeded in 771ms:
+===
+35:#include <ATen/ops/clamp.h>
+36:#include <ATen/ops/clamp_max.h>
+37:#include <ATen/ops/clamp_max_native.h>
+38:#include <ATen/ops/clamp_min.h>
+39:#include <ATen/ops/clamp_min_native.h>
+40:#include <ATen/ops/clamp_native.h>
+91:static inline void check_for_unsupported_clamp_dtypes(ScalarType dtype) {
+93:      !isComplexType(dtype), "clamp is not supported for complex types");
+96:static inline void check_for_unsupported_clamp_dtypes(const Scalar& s) {
+98:      !s.isComplex(), "clamp is not supported for complex types");
+
+exec
+/bin/bash -lc 'for p in aten/src/ATen/native/TensorFactories.cpp aten/src/ATen/native/cpu/TensorFactoriesKernel.cpp aten/src/ATen/native/cuda/TensorFactories.cu; do echo "== $p"; curl -sS -o /tmp/y -w "%{http_code}'"\\n\" \"https://raw.githubusercontent.com/pytorch/pytorch/main/"'$p"; grep -n "nan_to_num" -A 30 /tmp/y | head -60; done' in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ succeeded in 2587ms:
+== aten/src/ATen/native/TensorFactories.cpp
+200
+== aten/src/ATen/native/cpu/TensorFactoriesKernel.cpp
+404
+== aten/src/ATen/native/cuda/TensorFactories.cu
+200
+
+exec
+/bin/bash -lc 'python3 -m pip --version 2>&1; df -h / | tail -1' in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ succeeded in 0ms:
+/usr/bin/python3: No module named pip
+overlay         1.1T  839G  189G  82% /
+
+exec
+/bin/bash -lc 'curl -sS "https://raw.githubusercontent.com/pytorch/pytorch/main/aten/src/ATen/native/TensorFactories.cpp" -o /tmp/tf.cpp; grep -n "nan_to_num" -A 40 /tmp/tf.cpp | head -80' in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ succeeded in 400ms:
+exec
+/bin/bash -lc 'curl -sS "https://raw.githubusercontent.com/pytorch/pytorch/main/aten/src/ATen/native/native_functions.yaml" -o /tmp/nf.yaml; grep -n "nan_to_num" /tmp/nf.yaml' in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ succeeded in 933ms:
+3320:- func: nan_to_num(Tensor self, float? nan=None, float? posinf=None, float? neginf=None) -> Tensor
+3323:    CompositeExplicitAutograd: nan_to_num
+3324:    SparseCPU, SparseCUDA, SparseMPS, SparseXPU: nan_to_num_sparse
+3327:- func: nan_to_num_(Tensor(a!) self, float? nan=None, float? posinf=None, float? neginf=None) -> Tensor(a!)
+3330:    CompositeExplicitAutograd: nan_to_num_
+3331:    SparseCPU, SparseCUDA, SparseMPS, SparseXPU: nan_to_num_sparse_
+3334:- func: nan_to_num.out(Tensor self, float? nan=None, float? posinf=None, float? neginf=None, *, Tensor(a!) out) -> Tensor(a!)
+3336:    CPU, CUDA, MTIA, XPU, MPS: nan_to_num_out
+3337:    SparseCPU, SparseCUDA, SparseMPS, SparseXPU: nan_to_num_sparse_out
+
+exec
+/bin/bash -lc 'for p in TensorConversions.cpp TensorFactories.cpp TensorCompare.cpp; do echo "== $p"; curl -sS "https://raw.githubusercontent.com/pytorch/pytorch/main/aten/src/ATen/native/$p" -o /tmp/z; grep -n "nan_to_num" -A 30 /tmp/z | head -50; done' in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ succeeded in 1639ms:
+== TensorConversions.cpp
+== TensorFactories.cpp
+== TensorCompare.cpp
+
+exec
+/bin/bash -lc 'wc -l /tmp/tf.cpp; grep -n "nan" /tmp/tf.cpp | head -20' in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ succeeded in 0ms:
+2280 /tmp/tf.cpp
+
+exec
+/bin/bash -lc 'curl -sS "https://grep.app/api/search?q=nan_to_num%28const%20Tensor&filter[repo][0]=pytorch/pytorch" | head -c 3000' in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ succeeded in 0ms:
+curl: (3) bad range in URL position 66:
+https://grep.app/api/search?q=nan_to_num%28const%20Tensor&filter[repo][0]=pytorch/pytorch
+                                                                 ^
+
+exec
+/bin/bash -lc 'curl -sS -G "https://grep.app/api/search" --data-urlencode "q=nan_to_num_impl" --data-urlencode "filter[repo][0]=pytorch/pytorch" | head -c 4000' in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ succeeded in 274ms:
+<!DOCTYPE html><html lang="en" data-astro-cid-4wdtffzm><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="theme-color" content="#000"><link rel="icon" href="data:,"><title>Vercel Security Checkpoint</title><style>.spinner[data-astro-cid-ijmsm3te]{flex-direction:column;justify-content:center;align-items:center;display:flex}.spinner-circle[data-astro-cid-ijmsm3te]{transform-origin:50%;animation:1s step-start infinite spinner-circle-animate}rect[data-astro-cid-ijmsm3te]{fill:var(--ds-gray-900)}@keyframes spinner-circle-animate{0%{transform:rotate(0)}10%{transform:rotate(36deg)}20%{transform:rotate(72deg)}30%{transform:rotate(108deg)}40%{transform:rotate(144deg)}50%{transform:rotate(180deg)}60%{transform:rotate(216deg)}70%{transform:rotate(252deg)}80%{transform:rotate(288deg)}90%{transform:rotate(324deg)}to{transform:rotate(360deg)}}:root{--ds-gray-900:#666;--ds-gray-alpha-1000:#000000e8;--background-color:#fff;--link-color:#0070f3}@media (prefers-color-scheme:dark){:root{--ds-gray-900:#a1a1a1;--ds-gray-alpha-1000:#ffffffeb;--background-color:#0a0a0a;--link-color:#3291ff}}html{box-sizing:border-box}[data-astro-cid-4wdtffzm],[data-astro-cid-4wdtffzm]:after,[data-astro-cid-4wdtffzm]:before{box-sizing:inherit}body{word-break:break-word;font-kerning:auto;font-variant:normal;text-rendering:optimizelegibility;hyphens:auto;background-color:var(--background-color);height:100vh;max-height:100vh;color:var(--ds-gray-900);margin:0;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Noto Sans,Helvetica,Arial,sans-serif,Apple Color Emoji,Segoe UI Emoji;font-size:1.2rem;line-height:1.65}.container[data-astro-cid-4wdtffzm]{flex-direction:column;justify-content:center;min-height:100%;display:flex}#root[data-astro-cid-4wdtffzm]{display:none}main[data-astro-cid-4wdtffzm]{text-align:center;max-width:80rem;margin:auto;padding:4rem 6rem}p[data-astro-cid-4wdtffzm]#header-text,p[data-astro-cid-4wdtffzm]#header-noscript-text{color:var(--ds-gray-alpha-1000);text-align:center;font-size:1.2rem;font-weight:500;line-height:32px}#fix-container[data-astro-cid-4wdtffzm]{flex-direction:column;align-items:center;display:flex}.fix-text[data-astro-cid-4wdtffzm]{color:var(--link-color);cursor:pointer;margin-top:0;font-family:ui-monospace,SFMono-Regular,SF Mono,Menlo,Consolas,Liberation Mono,monospace;font-size:.75rem;font-weight:200;line-height:1rem;text-decoration:underline}.metadata-text[data-astro-cid-4wdtffzm]{opacity:.7;margin-top:4px;font-family:ui-monospace,SFMono-Regular,SF Mono,Menlo,Consolas,Liberation Mono,monospace;font-size:.75rem;font-weight:200}footer[data-astro-cid-4wdtffzm]{color:var(--ds-gray-900);flex-direction:row;justify-content:center;align-items:center;padding-bottom:24px;font-family:ui-monospace,SFMono-Regular,SF Mono,Menlo,Consolas,Liberation Mono,monospace;font-size:.75rem;font-weight:200;line-height:1rem;display:flex}footer[data-astro-cid-4wdtffzm] div[data-astro-cid-4wdtffzm]{flex-direction:row;gap:3px;display:flex}@media (width<=600px){body{height:100dvh;max-height:100dvh}main[data-astro-cid-4wdtffzm]{padding:1rem 2rem}body{text-align:center;font-size:1.4rem;line-height:1.55}footer[data-astro-cid-4wdtffzm]{text-align:center;flex-direction:column;padding:24px 12px;display:flex;& .hide-mobile{display:none}}footer[data-astro-cid-4wdtffzm] p[data-astro-cid-4wdtffzm]{margin:6px auto}footer[data-astro-cid-4wdtffzm] div[data-astro-cid-4wdtffzm]{flex-direction:column;gap:0;display:flex}}
+</style></head><body data-astro-cid-4wdtffzm><div id="root" class="container" data-astro-cid-4wdtffzm><main data-astro-cid-4wdtffzm><div class="spinner" data-astro-cid-ijmsm3te><svg width="24" height="24" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg" data-astro-cid-ijmsm3te><g class="spinner-circle" data-astro-cid-ijmsm3te><rect x="11" y="1" width="2" height="6" opacity="1" data-astro-cid-ijmsm3te></rect><rect x="11" y="1" width="2" height="6" transform="rotate(36 12 12)" opacity=".1" data-astro-ccurl: (23) Failure writing output to destination
+
+exec
+/bin/bash -lc 'cd /root/work/Task/17-pr-review-audit/worktrees/ci212 && grep -rn "sanitize" tests/unit/test_standalone_final_norm.py | head' in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ succeeded in 0ms:
+200:        "_stage_standalone_cpu_batch", "_sanitize_training_batch", "_sanitize_sequence_tensor",
+
+exec
+/bin/bash -lc 'python3 -m ensurepip --version 2>&1 | head -3; python3 --version' in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ succeeded in 0ms:
+/usr/bin/python3: No module named ensurepip
+Python 3.10.12
+
+exec
+/bin/bash -lc 'cd /tmp && timeout 300 python3 -m venv --without-pip /tmp/venv 2>&1 | tail -3; ls /tmp/venv/bin 2>/dev/null' in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ succeeded in 0ms:
+Activate.ps1
+activate
+activate.csh
+activate.fish
+python
+python3
+python3.10
+
+exec
+/bin/bash -lc 'curl -sS -G "https://sourcegraph.com/.api/search/stream" --data-urlencode "q=repo:''^github.com/pytorch/pytorch$ nan_to_num_impl count:10" --data-urlencode "v=V3" 2>&1 | head -c 3000' in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ succeeded in 441ms:
+<!DOCTYPE html>
+<html>
+<head>
+  <meta content="width=device-width, initial-scale=1, maximum-scale=1" name="viewport">
+  <title>Sourcegraph - Firewall Block</title>
+  <style>
+    body {
+      color: #111111;
+      font-family: "Source Sans, Helvetica Neue", Helvetica, Arial, sans-serif;
+      margin: auto;
+      margin-top: 20px;
+      font-size: 18px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      height: 100vh;
+    }
+
+    img {
+      max-width: 40vw;
+    }
+
+    .container {
+      max-width: 45rem;
+      gap: 4rem;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .container-text {
+      max-width: 50rem;    
+    }
+
+    ul {
+      align-self: center;
+      text-align: left;
+      margin-top: 0px;
+    }
+    
+    ul li {
+      margin-top: 10px;
+    }
+
+  </style>
+</head>
+
+<body>
+  <div class="container">
+    <svg class="logo" width="292" height="40" viewBox="0 0 292 40" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <g clip-path="url(#clip0_1_56)">
+        <g clip-path="url(#clip1_1_56)">
+        <path d="M15.3005 12.069L20.4268 13.4346L17.1 1L11.1867 2.5911L13.1284 9.892C13.4103 10.9535 14.2439 11.7871 15.3005 12.069Z" fill="#F34E3F" style="fill:#F34E3F;fill:color(display-p3 0.9521 0.3074 0.2472);fill-opacity:1;"/>
+        <path d="M17.4065 25.9427L20.9 39L26.8133 37.4089L21.4982 17.4846L1.57148 12.1745L0 18.1172L13.0426 21.6034L3.48374 31.172L7.80348 35.5285L17.4065 25.9427Z" fill="#F34E3F" style="fill:#F34E3F;fill:color(display-p3 0.9521 0.3074 0.2472);fill-opacity:1;"/>
+        <path d="M25.5409 18.5535L26.9138 23.6995C27.1982 24.761 28.0293 25.5946 29.0884 25.8765L36.431 27.828L38.0024 21.8853L25.5409 18.5535Z" fill="#F34E3F" style="fill:#F34E3F;fill:color(display-p3 0.9521 0.3074 0.2472);fill-opacity:1;"/>
+        <path d="M24.4818 14.4937L27.4826 14.5991C28.299 14.5991 29.0663 14.2804 29.6425 13.7018L34.5138 8.82554L30.1941 4.46902L25.4649 9.19083C24.9035 9.75225 24.5823 10.4975 24.5627 11.2943L24.4818 14.4937Z" fill="#F34E3F" style="fill:#F34E3F;fill:color(display-p3 0.9521 0.3074 0.2472);fill-opacity:1;"/>
+        </g>
+        </g>
+        <path d="M64.5554 17.7589C62.9566 17.0736 60.9179 16.5225 58.4367 16.1006C56.9309 15.8103 55.8039 15.5348 55.051 15.2714C54.2981 15.008 53.7432 14.691 53.3887 14.3227C53.0318 13.9545 52.8534 13.4667 52.8534 12.8619C52.8534 12.1254 53.0563 11.545 53.4669 11.1231C53.8752 10.7012 54.4374 10.4183 55.1488 10.2745C55.8626 10.1306 56.7328 10.0574 57.762 10.0574C59.1872 10.0574 60.6465 10.2281 62.1377 10.572C63.6289 10.9158 65.2203 11.4402 66.9094 12.1523L67.7406 6.69929C66.2348 6.01401 64.6458 5.50188 62.9689 5.15802C61.2919 4.8166 59.5685 4.64345 57.8011 4.64345C55.689 4.64345 53.7481 4.96536 51.9807 5.61162C50.2108 6.25788 48.7979 7.21142 47.7443 8.47712C46.6882 9.74037 46.1602 11.2816 46.1602 13.0985C46.1602 14.7324 46.5562 16.0762 47.3483 17.1273C48.1403 18.1808 49.3015 19.0246 50.8342 19.6562C52.3645 20.2878 54.3592 20.
+exec
+/bin/bash -lc 'cd /tmp && timeout 120 curl -sSL -o get-pip.py https://bootstrap.pypa.io/get-pip.py && timeout 300 python3 get-pip.py --break-system-packages -q 2>&1 | tail -3; python3 -m pip --version' in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ succeeded in 5529ms:
+ms-service-profiler 26.0.0 requires pydantic, which is not installed.
+ms-service-profiler 26.0.0 requires scipy, which is not installed.
+WARNING: Running pip as the 'root' user can result in broken permissions and conflicting behaviour with the system package manager, possibly rendering your system unusable. It is recommended to use a virtual environment instead: https://pip.pypa.io/warnings/venv. Use the --root-user-action option if you know what you are doing and want to suppress this warning.
+pip 26.3.1 from /usr/local/lib/python3.10/dist-packages/pip (python 3.10)
+
+exec
+/bin/bash -lc 'cd /tmp && timeout 1200 python3 -m pip install --break-system-packages -q torch --index-url https://download.pytorch.org/whl/cpu 2>&1 | tail -5; python3 -c "import torch; print(torch.__version__)"' in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ succeeded in 95256ms:
+superkernel 0.1.0 requires decorator>=5.1.0, which is not installed.
+superkernel 0.1.0 requires numpy>=1.21.6, which is not installed.
+superkernel 0.1.0 requires psutil>=5.9, which is not installed.
+superkernel 0.1.0 requires scipy>=1.7.3, which is not installed.
+WARNING: Running pip as the 'root' user can result in broken permissions and conflicting behaviour with the system package manager, possibly rendering your system unusable. It is recommended to use a virtual environment instead: https://pip.pypa.io/warnings/venv. Use the --root-user-action option if you know what you are doing and want to suppress this warning.
+/usr/local/lib/python3.10/dist-packages/torch/_subclasses/functional_tensor.py:368: UserWarning: Failed to initialize NumPy: No module named 'numpy' (Triggered internally at /__w/pytorch/pytorch/torch/csrc/utils/tensor_numpy.cpp:84.)
+  cpu = _conversion_method_template(device=torch.device("cpu"))
+2.14.1+cpu
+
+exec
+/bin/bash -lc 'cd /tmp && timeout 600 python3 -m pip install --break-system-packages -q numpy pytest 2>&1 | tail -2; python3 -c "import numpy, pytest; print(numpy.__version__, pytest.__version__)"' in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ succeeded in 13330ms:
+mindstudio-kl 26.3.0 requires numpy<=1.26.4, but you have numpy 2.2.6 which is incompatible.
+WARNING: Running pip as the 'root' user can result in broken permissions and conflicting behaviour with the system package manager, possibly rendering your system unusable. It is recommended to use a virtual environment instead: https://pip.pypa.io/warnings/venv. Use the --root-user-action option if you know what you are doing and want to suppress this warning.
+2.2.6 9.2.0
+
+exec
+/bin/bash -lc "cd /tmp && cat > exp1.py <<'EOF'
+import torch
+
+def legacy(tensor, clip):
+    bad = ~torch.isfinite(tensor).flatten(start_dim=2).all(dim=-1)
+    safe = torch.nan_to_num(tensor, nan=0.0, posinf=0.0, neginf=0.0)
+    if clip is not None:
+        row_abs = safe.detach().float().abs().flatten(start_dim=2).amax(dim=-1)
+        bad = bad | (row_abs > clip)
+        safe = safe.clamp(min=-clip, max=clip)
+    return safe, bad
+
+def new(tensor, clip, limit=8*1024*1024, width_lim=4096):
+    bad = ~torch.isfinite(tensor).flatten(start_dim=2).all(dim=-1)
+    safe = torch.nan_to_num(tensor, nan=0.0, posinf=0.0, neginf=0.0)
+    if clip is not None:
+        w = 1
+        for d in safe.shape[2:]:
+            w *= d
+        if safe.dtype not in (torch.bfloat16, torch.float16) or safe.numel() <= limit or w < width_lim:
+            row_abs = safe.detach().float().abs().flatten(start_dim=2).amax(dim=-1)
+            bad = bad | (row_abs > clip)
+            safe = safe.clamp(min=-clip, max=clip)
+        else:
+            det = safe.detach()
+            rd = tuple(range(2, det.dim()))
+            if len(rd) == 1 or det.is_contiguous():
+                rmin, rmax = torch.aminmax(det.flatten(start_dim=2), dim=-1)
+            else:
+                rmin = torch.amin(det, dim=rd)
+                rmax = torch.amax(det, dim=rd)
+            bad |= (rmin.float() < -clip) | (rmax.float() > clip)
+            safe.clamp_(min=-clip, max=clip)
+    return safe, bad
+
+torch.manual_seed(0)
+# fuzz large bf16 contiguous
+for shape in [(2,1025,4096),(1,2100,4096),(2,5,1024,4096)]:
+    t = torch.randn(*shape, dtype=torch.bfloat16)
+    t[0,0,0] = float('nan')
+    t[1,1,1] = float('inf')
+    t[1,2,2] = -float('inf')
+    t[0,3,3] = 10000.5
+    t[0,4,4] = -10000.5
+    t[0,5,...] = 20000.
+    orig = t.clone()
+    a, ab = legacy(t, 1e4)
+    b, bb = new(t, 1e4)
+    print(shape, 'contig', torch.equal(a,b), torch.equal(ab,bb), torch.equal(t, orig))
+EOF
+python3 exp1.py" in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ exited 1 in 1672ms:
+(2, 1025, 4096) contig True True False
+Traceback (most recent call last):
+  File "/tmp/exp1.py", line 40, in <module>
+    t[1,1,1] = float('inf')
+IndexError: index 1 is out of bounds for dimension 0 with size 1
+
+exec
+/bin/bash -lc "cd /tmp && cat > exp2.py <<'EOF'
+import torch
+t = torch.randn(2,1025,4096, dtype=torch.bfloat16)
+t[0,0,0] = float('nan')
+orig = t.clone()
+s = torch.nan_to_num(t, nan=0.0, posinf=0.0, neginf=0.0)
+print(\"alias:\", s.data_ptr()==t.data_ptr(), \"same storage:\", s.untyped_storage().data_ptr()==t.untyped_storage().data_ptr(), \"contig:\", s.is_contiguous())
+print(\"input mutated after nan_to_num:\", not torch.equal(t, orig))
+s2 = s.clamp_(min=-1e4, max=1e4)
+print(\"input mutated after clamp_:\", not torch.equal(t, orig))
+print(\"s is s2\", s is s2)
+EOF
+python3 exp2.py" in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ succeeded in 1456ms:
+alias: False same storage: False contig: True
+input mutated after nan_to_num: True
+input mutated after clamp_: True
+s is s2 True
+
+exec
+/bin/bash -lc "cd /tmp && cat > exp3.py <<'EOF'
+import torch
+t = torch.randn(2,1025,4096, dtype=torch.bfloat16)
+t[0,0,0] = float('nan')
+orig = t.clone()
+s = torch.nan_to_num(t, nan=0.0, posinf=0.0, neginf=0.0)
+print(\"exists alias:\", s.untyped_storage().data_ptr()==t.untyped_storage().data_ptr())
+print(\"input mutated after nan_to_num:\", not torch.equal(t, orig, equal_nan=True))
+s.clamp_(min=-1e4, max=1e4)
+print(\"input mutated after clamp_:\", not torch.equal(t, orig, equal_nan=True))
+
+# non-contiguous case: nan_to_num on transposed tensor
+t2 = torch.randn(1,4,4096, dtype=torch.bfloat16).transpose(-1,-2)
+t2[0,0,0]=float('nan')
+o2=t2.clone()
+s2=torch.nan_to_num(t2,nan=0.,posinf=0.,neginf=0.)
+print(\"nc same storage:\", s2.untyped_storage().data_ptr()==t2.untyped_storage().data_ptr(), \"contig\", s2.is_contiguous())
+print(\"nc input mutated:\", not torch.equal(t2,o2,equal_nan=True))
+# expand case
+t3 = torch.ones(1,4,1, dtype=torch.bfloat16).expand(1,4,4096)
+o3 = t3.clone()
+s3 = torch.nan_to_num(t3,nan=0.,posinf=0.,neginf=0.)
+print(\"expand same storage:\", s3.untyped_storage().data_ptr()==t3.untyped_storage().data_ptr())
+s3.clamp_(min=-1e4,max=1e4)
+print(\"expand input mutated:\", not torch.equal(t3,o3,equal_nan=True))
+EOF
+python3 exp3.py" in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ exited 1 in 1522ms:
+exists alias: False
+Traceback (most recent call last):
+  File "/tmp/exp3.py", line 7, in <module>
+    print("input mutated after nan_to_num:", not torch.equal(t, orig, equal_nan=True))
+TypeError: equal() got an unexpected keyword argument 'equal_nan'
+
+exec
+/bin/bash -lc "cd /tmp && cat > exp3.py <<'EOF'
+import torch
+def eq(a,b): return torch.allclose(a,b,equal_nan=True)
+
+t = torch.randn(2,1025,4096, dtype=torch.bfloat16)
+t[0,0,0]=float('nan'); t[0,0,1]=float('inf'); t[0,0,2]=20000.
+orig=t.clone()
+s = torch.nan_to_num(t,nan=0.,posinf=0.,neginf=0.)
+print(\"contig same storage:\", s.untyped_storage().data_ptr()==t.untyped_storage().data_ptr())
+print(\"contig input mutated after nan_to_num:\", not eq(t,orig))
+s.clamp_(min=-1e4,max=1e4)
+print(\"contig input mutated after clamp_:\", not eq(t,orig))
+
+t2 = torch.randn(1,4,4096, dtype=torch.bfloat16).transpose(-1,-2)
+t2[0,0,0]=float('nan'); t2[0,1,0]=float('inf'); t2[0,2,0]=20000.
+o2=t2.clone()
+s2=torch.nan_to_num(t2,nan=0.,posinf=0.,neginf=0.)
+print(\"transposed same storage:\", s2.untyped_storage().data_ptr()==t2.untyped_storage().data_ptr(), \"contig\", s2.is_contiguous())
+print(\"transposed input mutated after nan_to_num:\", not eq(t2,o2))
+
+t3 = torch.ones(1,4,1, dtype=torch.bfloat16).expand(1,4,4096)
+t3[0,0,0]=float('nan')
+o3=t3.clone()
+s3=torch.nan_to_num(t3,nan=0.,posinf=0.,neginf=0.)
+print(\"expand same storage:\", s3.untyped_storage().data_ptr()==t3.untyped_storage().data_ptr())
+s3.clamp_(min=-1e4,max=1e4)
+print(\"expand input mutated after clamp_:\", not eq(t3,o3))
+EOF
+python3 exp3.py" in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ succeeded in 1621ms:
+contig same storage: False
+contig input mutated after nan_to_num: False
+contig input mutated after clamp_: False
+transposed same storage: False contig False
+transposed input mutated after nan_to_num: False
+expand same storage: False
+expand input mutated after clamp_: False
+
+exec
+/bin/bash -lc "cd /tmp && cat > exp4.py <<'EOF'
+import torch
+def new(tensor, clip, limit=8*1024*1024, width_lim=4096):
+    bad = ~torch.isfinite(tensor).flatten(start_dim=2).all(dim=-1)
+    safe = torch.nan_to_num(tensor, nan=0.0, posinf=0.0, neginf=0.0)
+    if clip is not None:
+        w=1
+        for d in safe.shape[2:]: w*=d
+        if safe.dtype not in (torch.bfloat16, torch.float16) or safe.numel()<=limit or w<width_lim:
+            row_abs = safe.detach().float().abs().flatten(start_dim=2).amax(dim=-1)
+            bad = bad | (row_abs > clip)
+            safe = safe.clamp(min=-clip,max=clip)
+        else:
+            det = safe.detach()
+            rd = tuple(range(2,det.dim()))
+            if len(rd)==1 or det.is_contiguous():
+                rmin,rmax = torch.aminmax(det.flatten(start_dim=2),dim=-1)
+            else:
+                rmin=torch.amin(det,dim=rd); rmax=torch.amax(det,dim=rd)
+            bad |= (rmin.float()<-clip)|(rmax.float()>clip)
+            safe.clamp_(min=-clip,max=clip)
+    return safe,bad
+
+for dtype in (torch.bfloat16, torch.float16):
+    f = torch.ones((2,1025,4096), dtype=dtype, requires_grad=True)
+    with torch.no_grad():
+        f[0,0,0]=float('nan')
+        f[1,1,1]=2e4
+    try:
+        s,b = new(f,1e4)
+        (g,) = torch.autograd.grad(s.sum(), f)
+        print(dtype, \"grad ok\", g[0,0,0].item(), g[1,1,1].item())
+    except Exception as e:
+        print(dtype, \"ERR\", type(e).__name__, e)
+EOF
+python3 exp4.py" in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ succeeded in 2048ms:
+torch.bfloat16 grad ok 0.0 0.0
+torch.float16 grad ok 0.0 0.0
+
+exec
+/bin/bash -lc 'cd /root/work/Task/17-pr-review-audit/worktrees/ci212 && timeout 600 python3 -m pytest tests/unit/test_step_overhead.py -x -q -p no:cacheprovider 2>&1 | tail -30' in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ succeeded in 1869ms:
+
+==================================== ERRORS ====================================
+______________ ERROR collecting tests/unit/test_step_overhead.py _______________
+ImportError while importing test module '/root/work/Task/17-pr-review-audit/worktrees/ci212/tests/unit/test_step_overhead.py'.
+Hint: make sure your test modules/packages have valid Python names.
+Traceback:
+/usr/lib/python3.10/importlib/__init__.py:126: in import_module
+    return _bootstrap._gcd_import(name[level:], package, level)
+tests/unit/test_step_overhead.py:20: in <module>
+    from verl_speco.trainer.tq_sample_source import TQFeatureDataLoader, TQPrefetchIterator
+verl_speco/trainer/tq_sample_source.py:16: in <module>
+    from verl_speco.trainer.reference_sample_source import (
+verl_speco/trainer/reference_sample_source.py:19: in <module>
+    from verl_speco.standalone_ray_runtime import get_queue
+verl_speco/standalone_ray_runtime.py:33: in <module>
+    from verl_speco.standalone_tq_training_launcher import (
+verl_speco/standalone_tq_training_launcher.py:47: in <module>
+    from omegaconf import OmegaConf
+E   ModuleNotFoundError: No module named 'omegaconf'
+=========================== short test summary info ============================
+ERROR tests/unit/test_step_overhead.py
+!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!
+!!!!!!!!!!!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!!!!!!!!!!!
+1 error in 1.43s
+
+exec
+/bin/bash -lc 'cd /tmp && timeout 600 python3 -m pip install --break-system-packages -q omegaconf hydra-core 2>&1 | tail -2; cd /root/work/Task/17-pr-review-audit/worktrees/ci212 && timeout 600 python3 -m pytest tests/unit/test_step_overhead.py -x -q -p no:cacheprovider 2>&1 | tail -20' in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ succeeded in 16278ms:
+WARNING: Running pip as the 'root' user can result in broken permissions and conflicting behaviour with the system package manager, possibly rendering your system unusable. It is recommended to use a virtual environment instead: https://pip.pypa.io/warnings/venv. Use the --root-user-action option if you know what you are doing and want to suppress this warning.
+........s....s.................s.s.s........sssss............            [100%]
+51 passed, 10 skipped in 10.70s
+
+exec
+/bin/bash -lc "cd /tmp && python3 - <<'EOF'
+import torch
+for dtype in (torch.float32, torch.bfloat16):
+    t = torch.ones(4,5,dtype=dtype)
+    s = torch.nan_to_num(t,nan=0.,posinf=0.,neginf=0.)
+    print(dtype, 'clean alias:', s.untyped_storage().data_ptr()==t.untyped_storage().data_ptr())
+    t2 = torch.ones(4,5,dtype=dtype).t()
+    s2 = torch.nan_to_num(t2,nan=0.,posinf=0.,neginf=0.)
+    print(dtype, 'clean noncontig alias:', s2.untyped_storage().data_ptr()==t2.untyped_storage().data_ptr())
+    t3 = torch.ones(4,5,dtype=dtype)
+    s3 = torch.nan_to_num(t3, nan=None, posinf=None, neginf=None)
+    print(dtype, 'no-args alias:', s3.untyped_storage().data_ptr()==t3.untyped_storage().data_ptr())
+    t4 = torch.ones(0,5,dtype=dtype)
+    s4 = torch.nan_to_num(t4)
+    print(dtype, 'empty alias:', s4.untyped_storage().data_ptr()==t4.untyped_storage().data_ptr())
+EOF" in /root/work/Task/17-pr-review-audit/worktrees/ci212
+exec
+/bin/bash -lc "python3 - <<'EOF'
+import torch, inspect
+print(torch.nan_to_num.__doc__[:800])
+EOF" in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ succeeded in 1380ms:
+torch.float32 clean alias: False
+torch.float32 clean noncontig alias: False
+torch.float32 no-args alias: False
+torch.float32 empty alias: True
+torch.bfloat16 clean alias: False
+torch.bfloat16 clean noncontig alias: False
+torch.bfloat16 no-args alias: False
+torch.bfloat16 empty alias: True
+
+ succeeded in 1385ms:
+
+nan_to_num(input, nan=0.0, posinf=None, neginf=None, *, out=None) -> Tensor
+
+Replaces :literal:`NaN`, positive infinity, and negative infinity values in :attr:`input`
+with the values specified by :attr:`nan`, :attr:`posinf`, and :attr:`neginf`, respectively.
+By default, :literal:`NaN`\ s are replaced with zero, positive infinity is replaced with the
+greatest finite value representable by :attr:`input`'s dtype, and negative infinity
+is replaced with the least finite value representable by :attr:`input`'s dtype.
+
+Args:
+    input (Tensor): the input tensor.
+    nan (Number, optional): the value to replace :literal:`NaN`\s with. Default is zero.
+    posinf (Number, optional): if a Number, the value to replace positive infinity values with.
+        If None, positive infinity values are replace
+
+exec
+/bin/bash -lc "curl -sS \"https://api.github.com/repos/pytorch/pytorch/contents/aten/src/ATen/native?ref=main\" | grep '\"name\"' | head -100" in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ succeeded in 788ms:
+    "name": "Activation.cpp",
+    "name": "Activation.h",
+    "name": "AdaptiveAveragePooling.cpp",
+    "name": "AdaptiveAveragePooling3d.cpp",
+    "name": "AdaptiveMaxPooling2d.cpp",
+    "name": "AdaptiveMaxPooling3d.cpp",
+    "name": "AdaptivePooling.h",
+    "name": "AffineGridGenerator.cpp",
+    "name": "AmpKernels.cpp",
+    "name": "AmpKernels.h",
+    "name": "AutogradComposite.cpp",
+    "name": "AveragePool2d.cpp",
+    "name": "AveragePool3d.cpp",
+    "name": "BatchLinearAlgebra.cpp",
+    "name": "BatchLinearAlgebra.h",
+    "name": "BatchLinearAlgebraKernel.cpp",
+    "name": "BinaryOps.cpp",
+    "name": "BinaryOps.h",
+    "name": "Blas.cpp",
+    "name": "BlasKernel.cpp",
+    "name": "Bucketization.cpp",
+    "name": "BucketizationUtils.h",
+    "name": "CPUBlas.cpp",
+    "name": "CPUBlas.h",
+    "name": "CPUFallback.cpp",
+    "name": "CPUFallback.h",
+    "name": "CanUse32BitIndexMath.h",
+    "name": "ChanelShuffle.cpp",
+    "name": "Col2Im.cpp",
+    "name": "ComparisonUtils.cpp",
+    "name": "ComplexHelper.h",
+    "name": "CompositeRandomAccessor.h",
+    "name": "CompositeRandomAccessorCommon.h",
+    "name": "Constraints.cpp",
+    "name": "ConvUtils.h",
+    "name": "Convolution.cpp",
+    "name": "ConvolutionMM2d.cpp",
+    "name": "ConvolutionMM3d.cpp",
+    "name": "ConvolutionMM3d.h",
+    "name": "ConvolutionTBC.cpp",
+    "name": "Copy.cpp",
+    "name": "Copy.h",
+    "name": "Correlation.cpp",
+    "name": "Cross.cpp",
+    "name": "Cross.h",
+    "name": "DilatedConvolutionUtils.h",
+    "name": "DilatedMaxPool2d.cpp",
+    "name": "DilatedMaxPool3d.cpp",
+    "name": "DispatchStub.cpp",
+    "name": "DispatchStub.h",
+    "name": "Distance.cpp",
+    "name": "Distance.h",
+    "name": "DistributionTemplates.h",
+    "name": "Distributions.cpp",
+    "name": "Distributions.h",
+    "name": "Dropout.cpp",
+    "name": "ElementwiseRefMeta.cpp",
+    "name": "ElementwiseRefMeta.h",
+    "name": "Embedding.cpp",
+    "name": "EmbeddingBag.cpp",
+    "name": "EmbeddingBag.h",
+    "name": "Fill.cpp",
+    "name": "Fill.h",
+    "name": "ForeachOpsKernels.cpp",
+    "name": "ForeachUtils.h",
+    "name": "FractionalMaxPool2d.cpp",
+    "name": "FractionalMaxPool3d.cpp",
+    "name": "FractionalMaxPooling.h",
+    "name": "FunctionOfAMatrixUtils.cpp",
+    "name": "FunctionOfAMatrixUtils.h",
+    "name": "FusedAdagrad.cpp",
+    "name": "FusedAdagrad.h",
+    "name": "FusedAdam.cpp",
+    "name": "FusedAdam.h",
+    "name": "FusedSGD.cpp",
+    "name": "FusedSGD.h",
+    "name": "GatedLinearUnit.cpp",
+    "name": "Gelu.h",
+    "name": "GridSampler.cpp",
+    "name": "GridSampler.h",
+    "name": "GridSamplerUtils.h",
+    "name": "GroupedMMUtils.h",
+    "name": "Histogram.cpp",
+    "name": "Histogram.h",
+    "name": "Im2Col.cpp",
+    "name": "IndexKernel.h",
+    "name": "IndexingUtils.cpp",
+    "name": "IndexingUtils.h",
+    "name": "Integration.cpp",
+    "name": "Itertools.cpp",
+    "name": "LegacyBatching.cpp",
+    "name": "Lerp.cpp",
+    "name": "Lerp.h",
+    "name": "Linear.cpp",
+    "name": "LinearAlgebra.cpp",
+    "name": "LinearAlgebra.h",
+    "name": "LinearAlgebraUtils.h",
+    "name": "Loss.cpp",
+    "name": "LossCTC.cpp",
+    "name": "LossMulti.h",
+
+exec
+/bin/bash -lc "cd /tmp && python3 - <<'EOF'
+import torch
+for v in (10000.0, 10000.5, 2e4, -2e4, 100.25, 100.0, 100.5):
+    x = torch.tensor([v], requires_grad=True)
+    y = x.clamp(-1e4, 1e4)
+    y.sum().backward()
+    print(\"out-of-place\", v, x.grad.item())
+for v in (10000.0, 10000.5, 2e4, -2e4):
+    x = torch.tensor([v], requires_grad=True)
+    y = x.clamp_(-1e4, 1e4)
+    y.sum().backward()
+    print(\"in-place\", v, x.grad.item())
+EOF" in /root/work/Task/17-pr-review-audit/worktrees/ci212
+exec
+/bin/bash -lc "cd /tmp && python3 - <<'EOF'
+import torch
+# emulate new path vs legacy gradient on bf16, values near boundary
+def legacy(t, c):
+    b = ~torch.isfinite(t).flatten(start_dim=2).all(dim=-1)
+    s = torch.nan_to_num(t,nan=0.,posinf=0.,neginf=0.)
+    ra = s.detach().float().abs().flatten(start_dim=2).amax(dim=-1)
+    b = b | (ra > c)
+    return s.clamp(min=-c,max=c), b
+def new(t,c):
+    b = ~torch.isfinite(t).flatten(start_dim=2).all(dim=-1)
+    s = torch.nan_to_num(t,nan=0.,posinf=0.,neginf=0.)
+    d = s.detach()
+    lo,hi = torch.aminmax(d.flatten(start_dim=2), dim=-1)
+    b |= (lo.float() < -c) | (hi.float() > c)
+    s.clamp_(min=-c,max=c)
+    return s,b
+vals=[0.,1.,9999.,10000.,10000.5,1e5,-10000.,-10000.5]
+t=torch.tensor(vals,dtype=torch.bfloat16).reshape(1,1,-1).repeat(2,1,1)
+# make each row a single token with 8 features
+for name,fn in ((\"legacy\",legacy),(\"new\",new)):
+    x=t.clone().requires_grad_(True)
+    y,b=fn(x,1e4)
+    (g,)=torch.autograd.grad(y.sum(),x)
+    print(name, \"out\", y.detach().flatten().tolist())
+    print(name, \"grad\", g.flatten().tolist())
+EOF" in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ exited 1 in 1364ms:
+out-of-place 10000.0 0.0
+out-of-place 10000.5 0.0
+out-of-place 20000.0 0.0
+out-of-place -20000.0 0.0
+out-of-place 100.25 1.0
+out-of-place 100.0 1.0
+out-of-place 100.5 1.0
+Traceback (most recent call last):
+  File "<stdin>", line 9, in <module>
+RuntimeError: a leaf Variable that requires grad is being used in an in-place operation.
+
+ succeeded in 1450ms:
+legacy out [0.0, 1.0, 9984.0, 9984.0, 9984.0, 9984.0, -9984.0, -9984.0, 0.0, 1.0, 9984.0, 9984.0, 9984.0, 9984.0, -9984.0, -9984.0]
+legacy grad [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+new out [0.0, 1.0, 9984.0, 9984.0, 9984.0, 9984.0, -9984.0, -9984.0, 0.0, 1.0, 9984.0, 9984.0, 9984.0, 9984.0, -9984.0, -9984.0]
+new grad [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+exec
+/bin/bash -lc "cd /tmp && python3 - <<'EOF'
+import torch
+for v in [9999.0, 10000.0, 10000.1, 10001.0]:
+    x = torch.tensor([v], dtype=torch.float32, requires_grad=True)
+    y = x.clamp(-1e4,1e4)
+    y.sum().backward()
+    print(\"out-of-place float32\", v, x.grad.item())
+
+# non-leaf in-place, and log the pre-clamp values
+for v in [9999.0, 10000.0, 10000.1, 10001.0]:
+    x = torch.tensor([v], dtype=torch.float32, requires_grad=True)
+    z = x * 1.0
+    z.clamp_(-1e4,1e4)
+    z.sum().backward()
+    print(\"in-place nonleaf float32\", v, x.grad.item())
+
+for v in [9999.0, 10000.0, 10000.1, 10001.0]:
+    x = torch.tensor([v], dtype=torch.float32, requires_grad=True)
+    z = x * 1.0
+    w = z.clamp(-1e4,1e4)
+    w.sum().backward()
+    print(\"out-of-place nonleaf float32\", v, x.grad.item())
+EOF" in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ succeeded in 1301ms:
+out-of-place float32 9999.0 1.0
+out-of-place float32 10000.0 0.0
+out-of-place float32 10000.1 0.0
+out-of-place float32 10001.0 0.0
+in-place nonleaf float32 9999.0 1.0
+in-place nonleaf float32 10000.0 0.0
+in-place nonleaf float32 10000.1 0.0
+in-place nonleaf float32 10001.0 0.0
+out-of-place nonleaf float32 9999.0 1.0
+out-of-place nonleaf float32 10000.0 0.0
+out-of-place nonleaf float32 10000.1 0.0
+out-of-place nonleaf float32 10001.0 0.0
+
+exec
+/bin/bash -lc "cd /tmp && cat > fuzz.py <<'EOF'
+import torch, itertools, random
+
+def legacy(t, c):
+    bad = ~torch.isfinite(t).flatten(start_dim=2).all(dim=-1)
+    s = torch.nan_to_num(t, nan=0.0, posinf=0.0, neginf=0.0)
+    if c is not None:
+        ra = s.detach().float().abs().flatten(start_dim=2).amax(dim=-1)
+        bad = bad | (ra > c)
+        s = s.clamp(min=-c, max=c)
+    return s, bad
+
+LIMIT=8*1024*1024
+def new(t, c, limit=LIMIT):
+    bad = ~torch.isfinite(t).flatten(start_dim=2).all(dim=-1)
+    s = torch.nan_to_num(t, nan=0.0, posinf=0.0, neginf=0.0)
+    if c is not None:
+        w=1
+        for d in s.shape[2:]: w*=d
+        if s.dtype not in (torch.bfloat16, torch.float16) or s.numel()<=limit or w<4096:
+            ra = s.detach().float().abs().flatten(start_dim=2).amax(dim=-1)
+            bad = bad | (ra > c)
+            s = s.clamp(min=-c, max=c)
+        else:
+            d = s.detach()
+            rd = tuple(range(2, d.dim()))
+            if len(rd)==1 or d.is_contiguous():
+                lo,hi = torch.aminmax(d.flatten(start_dim=2), dim=-1)
+            else:
+                lo = torch.amin(d, dim=rd); hi = torch.amax(d, dim=rd)
+            bad |= (lo.float() < -c) | (hi.float() > c)
+            s.clamp_(min=-c, max=c)
+    return s,bad
+
+def exact_eq(a,b):
+    return torch.equal(a,b)
+
+torch.manual_seed(0)
+vals = [0.0, -0.0, 1.0, -1.0, 9999.0, 10000.0, 10000.5, -10000.0, -10000.5, 1e5, -1e5,
+        float('nan'), float('inf'), float('-inf'), 100.25, 100.0, -100.25]
+mismatch=0
+# force new path by lowering limit
+for dtype in (torch.bfloat16, torch.float16):
+  for shape in [(2,3,4096),(2,3,2,4096),(2,3,4096,2),(1,5,1,4099),(3,2,2048,2)]:
+    for rep in range(6):
+      t = torch.randn(*shape, dtype=torch.float32).to(dtype)
+      flat = t.flatten()
+      idx = torch.randperm(flat.numel())[:30]
+      flat[idx] = torch.tensor([random.choice(vals) for _ in range(30)], dtype=dtype)
+      layouts = {
+        'contig': t,
+        'tr': t.transpose(2,3),
+        'slice': t[..., :max(1,t.shape[-1]-1)] if t.shape[-1]>1 else t,
+      }
+      for name, tt in layouts.items():
+        if tt.shape[2:].numel() if hasattr(tt.shape[2:],'numel') else 1<0: pass
+        w=1
+        for d in tt.shape[2:]: w*=d
+        if w < 4096: continue
+        for c in (1e4, 100.25, 4096.0, 1.0e9):
+            a,ab = legacy(tt,c)
+            b,bb = new(tt,c,limit=100)
+            if not torch.equal(a,b) or not torch.equal(ab,bb):
+                mismatch+=1
+                print(\"MISMATCH\",dtype,shape,name,c)
+                print(\"vals:\", tt.detach().float().flatten().tolist()[:10])
+                print((a"'!=b).nonzero()[:5], (ab!=bb).nonzero()[:5])
+print("mismatches", mismatch)
+EOF
+python3 fuzz.py' in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ exited 1 in 1289ms:
+Traceback (most recent call last):
+  File "/tmp/fuzz.py", line 51, in <module>
+    'tr': t.transpose(2,3),
+IndexError: Dimension out of range (expected to be in range of [-3, 2], but got 3)
+
+exec
+/bin/bash -lc "cd /tmp && sed -i 's/            layouts = {/            layouts = {\\n                \"contig\": t,\\n            } if t.dim()==3 else {/' fuzz.py && python3 - <<'EOF'
+import re
+src=open('/tmp/fuzz.py').read()
+src=src.replace('''      layouts = {
+                \"contig\": t,
+            } if t.dim()==3 else {
+        'contig': t,
+        'tr': t.transpose(2,3),
+        'slice': t[..., :max(1,t.shape[-1]-1)] if t.shape[-1]>1 else t,
+      }''','''      if t.dim()==3:
+        layouts = {'contig': t, 'tr': t.transpose(1,2), 'slice': t[..., :-1]}
+      else:
+        layouts = {'contig': t, 'tr': t.transpose(2,3), 'slice': t[..., :-1]}''')
+open('/tmp/fuzz.py','w').write(src)
+EOF
+sed -n 40,60p /tmp/fuzz.py; python3 /tmp/fuzz.py" in /root/work/Task/17-pr-review-audit/worktrees/ci212
+ exited 1 in 1283ms:
+mismatch=0
+# force new path by lowering limit
+for dtype in (torch.bfloat16, torch.float16):
+  for shape in [(2,3,4096),(2,3,2,4096),(2,3,4096,2),(1,5,1,4099),(3,2,2048,2)]:
+    for rep in range(6):
+      t = torch.randn(*shape, dtype=torch.float32).to(dtype)
+      flat = t.flatten()
+      idx = torch.randperm(flat.numel())[:30]
+      flat[idx] = torch.tensor([random.choice(vals) for _ in range(30)], dtype=dtype)
+      layouts = {
+        'contig': t,
+        'tr': t.transpose(2,3),
+        'slice': t[..., :max(1,t.shape[-1]-1)] if t.shape[-1]>1 else t,
+      }
+      for name, tt in layouts.items():
+        if tt.shape[2:].numel() if hasattr(tt.shape[2:],'numel') else 1<0: pass
+        w=1
+        for d in tt.shape[2:]: w*=d
+        if w < 4096: continue
+        for c in (1e4, 100.25, 4096.0, 1.0e9):
+            a,ab = legacy(tt,c)
+Traceback (most recent call last):
+  File "/tmp/fuzz.py", line 51, in <module>
+    'tr': t.transpose(2,3),
+IndexError: Dimension out of range (expected to be in range of [-3, 2], but got 3)
+
