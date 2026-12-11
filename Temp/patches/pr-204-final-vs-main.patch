@@ -1,0 +1,314 @@
+diff --git a/docs/usage.md b/docs/usage.md
+index 33b306207e96fec0037e90d3da587da6b2862b65..f8b033e0f716ceb7552069544ca4606d9b8da130 100644
+--- a/docs/usage.md
++++ b/docs/usage.md
+@@ -701,6 +701,12 @@ assistant turn. Earlier history is retained. Rows contain `sample_id` and
+ Temperature, top-p, seed, request timeout and response retry settings are configurable.
+ All endpoints must serve the same model and chat template.
+ 
++When `jsonl_token_replay` reads a directory, shard discovery and training resume
++checks skip filenames ending in `.errors.jsonl`, `.discarded.jsonl`, or
++`.committed.jsonl`. Use a different suffix for training shards in that directory.
++Passing one of those sidecar files explicitly with `feature_store.path` is
++rejected at load time instead of failing later while reading samples.
++
+ Extract hidden features from existing answers, including the JSONL above:
+ 
+ ```bash
+diff --git a/tests/unit/test_draft_feature_store.py b/tests/unit/test_draft_feature_store.py
+index 496d1de5d3a04557b7f9960db7a12eea0adfe309..13140e6881fa87bdde68160070c89fdcda9799f2 100644
+--- a/tests/unit/test_draft_feature_store.py
++++ b/tests/unit/test_draft_feature_store.py
+@@ -175,6 +175,59 @@ def test_jsonl_token_replay_reads_input_ids_and_loss_mask(tmp_path):
+     assert store.get_metadata()["num_samples"] == 1
+ 
+ 
++def test_jsonl_token_replay_directory_skips_producer_sidecars(tmp_path):
++    (tmp_path / "samples.jsonl").write_text(
++        json.dumps({"input_ids": [1, 2, 3], "loss_mask": [0, 1, 1]}) + "\n",
++        encoding="utf-8",
++    )
++    extra_shard = "samples.errors.jsonl.backup.jsonl"
++    (tmp_path / extra_shard).write_text(
++        json.dumps({"input_ids": [4, 5, 6], "loss_mask": [0, 1, 1]}) + "\n",
++        encoding="utf-8",
++    )
++    (tmp_path / "samples.jsonl.errors.jsonl").write_text(
++        json.dumps({"error": "request failed"}) + "\n", encoding="utf-8"
++    )
++    (tmp_path / "samples.jsonl.discarded.jsonl").write_text(
++        json.dumps({"reason": "too long"}) + "\n", encoding="utf-8"
++    )
++    (tmp_path / "samples.jsonl.committed.jsonl").write_text(
++        json.dumps({"sample_id": "committed"}) + "\n", encoding="utf-8"
++    )
++
++    store = JsonlTokenReplayFeatureStore(tmp_path, read_only=True)
++
++    keys = list(store.iter_keys(shuffle=False))
++    assert keys == [f"{extra_shard}:0", "samples.jsonl:0"]
++    assert store.read(keys[0]).input_ids.tolist() == [4, 5, 6]
++    assert store.read(keys[1]).input_ids.tolist() == [1, 2, 3]
++    assert store.get_metadata()["num_files"] == 2
++    assert store.get_metadata()["num_samples"] == 2
++
++
++def test_jsonl_token_replay_directory_with_only_sidecars_reports_them(tmp_path):
++    (tmp_path / "samples.errors.jsonl").write_text("{}\n", encoding="utf-8")
++
++    with pytest.raises(
++        ValueError, match=r"only producer sidecars.*samples\.errors\.jsonl"
++    ):
++        JsonlTokenReplayFeatureStore(tmp_path, read_only=True)
++
++
++@pytest.mark.parametrize(
++    "suffix", [".errors.jsonl", ".discarded.jsonl", ".committed.jsonl"]
++)
++def test_jsonl_token_replay_explicit_sidecar_path_is_rejected(tmp_path, suffix):
++    path = tmp_path / f"samples{suffix}"
++    path.write_text(
++        json.dumps({"input_ids": [1, 2, 3], "loss_mask": [0, 1, 1]}) + "\n",
++        encoding="utf-8",
++    )
++
++    with pytest.raises(ValueError, match="producer sidecar cannot be used"):
++        JsonlTokenReplayFeatureStore(path, read_only=True)
++
++
+ def test_build_feature_store_from_config_supports_jsonl_token_replay(tmp_path):
+     path = tmp_path / "samples.jsonl"
+     path.write_text(
+diff --git a/tests/unit/test_standalone_resume.py b/tests/unit/test_standalone_resume.py
+index f0c57739bbba920e7ce21250bad58f65efd342f7..771f7fa72b732d65d73572a7d2aa30c173ffbabe 100644
+--- a/tests/unit/test_standalone_resume.py
++++ b/tests/unit/test_standalone_resume.py
+@@ -1596,6 +1596,96 @@ def test_build_input_fingerprint_handles_plain_jsonl_directory(tmp_path: Path) -
+     assert metadata["input_fingerprint"] == fingerprint
+ 
+ 
++def test_resume_ignores_jsonl_sidecar_changes(tmp_path: Path) -> None:
++    data_dir = tmp_path / "jsonl"
++    data_dir.mkdir()
++    shard = data_dir / "samples.jsonl"
++    shard.write_text('{"input_ids": [1, 2], "loss_mask": [0, 1]}\n', encoding="utf-8")
++    sidecars = [
++        data_dir / f"samples.jsonl.{kind}.jsonl"
++        for kind in ("errors", "discarded", "committed")
++    ]
++    for path in sidecars:
++        path.write_text("{}\n", encoding="utf-8")
++
++    checkpoint_path = tmp_path / "draft_step_1"
++    save_standalone_resume(checkpoint_path, [], optimizer_step=1, input_path=data_dir)
++    fingerprint = build_input_fingerprint(data_dir)
++    assert set(fingerprint["files"]) == {shard.name}
++
++    with sidecars[0].open("a", encoding="utf-8") as stream:
++        stream.write('{"error": "retry failed"}\n')
++    sidecars[1].unlink()
++    sidecars[2].write_text('{"sample_id": "new"}\n', encoding="utf-8")
++
++    assert build_input_fingerprint(data_dir) == fingerprint
++    _, metadata = load_standalone_resume(checkpoint_path, input_path=data_dir)
++    assert metadata["input_fingerprint"] == fingerprint
++
++    shard.write_text('{"input_ids": [1, 3], "loss_mask": [0, 1]}\n', encoding="utf-8")
++    with pytest.raises(ValueError, match="input file changed"):
++        load_standalone_resume(checkpoint_path, input_path=data_dir)
++
++
++def test_legacy_resume_fingerprint_with_jsonl_sidecars_still_resumes(
++    tmp_path: Path,
++) -> None:
++    data_dir = tmp_path / "jsonl"
++    data_dir.mkdir()
++    shard = data_dir / "samples.jsonl"
++    shard.write_text('{"input_ids": [1, 2], "loss_mask": [0, 1]}\n', encoding="utf-8")
++    sidecar = data_dir / "samples.jsonl.errors.jsonl"
++    sidecar.write_text('{"error": "request failed"}\n', encoding="utf-8")
++    checkpoint_path = tmp_path / "draft_step_1"
++    save_standalone_resume(checkpoint_path, [], optimizer_step=1, input_path=data_dir)
++
++    metadata_path = checkpoint_path / "standalone_resume.json"
++    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
++    fingerprint = metadata["input_fingerprint"]
++    fingerprint["files"][sidecar.name] = {
++        "size_bytes": sidecar.stat().st_size,
++        "sha256": "0" * 64,
++    }
++    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
++
++    consumed, loaded = load_standalone_resume(checkpoint_path, input_path=data_dir)
++    assert consumed == set()
++    assert loaded is not None
++    assert set(loaded["input_fingerprint"]["files"]) == {
++        shard.name,
++        sidecar.name,
++    }
++
++
++def test_input_fingerprint_reports_jsonl_directory_with_only_sidecars(tmp_path: Path) -> None:
++    sidecar = tmp_path / "samples.errors.jsonl"
++    sidecar.write_text("{}\n", encoding="utf-8")
++
++    fingerprint = build_input_fingerprint(tmp_path)
++    assert fingerprint["format"] == "directory"
++    assert fingerprint["files"] == {}
++
++    assert build_input_fingerprint(sidecar)["parser_format"] == "jsonl"
++
++
++def test_input_fingerprint_generic_directory_ignores_sidecars_in_subdirs(
++    tmp_path: Path,
++) -> None:
++    data_dir = tmp_path / "data"
++    nested = data_dir / "nested"
++    nested.mkdir(parents=True)
++    (nested / "part.parquet").write_bytes(b"parquet")
++    sidecar = data_dir / "samples.errors.jsonl"
++    sidecar.write_text("{}\n", encoding="utf-8")
++
++    fingerprint = build_input_fingerprint(data_dir)
++    assert fingerprint["format"] == "directory"
++    assert set(fingerprint["files"]) == {"nested/part.parquet"}
++
++    sidecar.write_text('{"error": "changed"}\n', encoding="utf-8")
++    assert build_input_fingerprint(data_dir) == fingerprint
++
++
+ def test_build_input_fingerprint_handles_generic_directory(tmp_path: Path) -> None:
+     data_dir = tmp_path / "data"
+     data_dir.mkdir()
+diff --git a/verl_speco/trainer/feature_store.py b/verl_speco/trainer/feature_store.py
+index e7b7aae74c2566eb9b0fb6c9946757268a67289f..aa0deacd261d32b523593581dfc269c6b3543b9e 100644
+--- a/verl_speco/trainer/feature_store.py
++++ b/verl_speco/trainer/feature_store.py
+@@ -35,6 +35,53 @@ logger = logging.getLogger(__name__)
+ SCHEMA_VERSION = 1
+ MANIFEST_NAME = "manifest.jsonl"
+ METADATA_NAME = "metadata.json"
++_JSONL_SIDECAR_SUFFIXES = (".errors.jsonl", ".discarded.jsonl", ".committed.jsonl")
++
++
++def is_jsonl_sidecar_name(name: str | os.PathLike[str]) -> bool:
++    """Return whether a filename is a producer/consumer JSONL sidecar."""
++
++    return os.fspath(name).endswith(_JSONL_SIDECAR_SUFFIXES)
++
++
++def _is_jsonl_sidecar(path: Path) -> bool:
++    return is_jsonl_sidecar_name(path.name)
++
++
++def discover_jsonl_shards(
++    directory: Path, *, require_shards: bool = True
++) -> list[Path]:
++    """Find replay shards in filename order, excluding producer sidecars.
++
++    Sidecars are the ``<output>.errors.jsonl`` and ``<output>.discarded.jsonl``
++    logs written beside standalone producer output, plus
++    ``<output>.committed.jsonl`` records written by feature consumers. They are
++    deliberately not rejected as shards when the directory also has real replay
++    data.
++    With ``require_shards=True`` (the feature-store path), a directory
++    containing only sidecars is a configuration error. General directory
++    fingerprinting can pass ``require_shards=False`` so it can fall back to the
++    generic directory format.
++    """
++    shards = []
++    sidecars = []
++    for path in sorted(directory.glob("*.jsonl")):
++        if _is_jsonl_sidecar(path):
++            sidecars.append(path.name)
++        else:
++            shards.append(path)
++    if sidecars:
++        ignored = ", ".join(sidecars)
++        if not shards and require_shards:
++            raise ValueError(
++                f"No JSONL training shards found at {directory}; "
++                f"only producer sidecars were found: {ignored}"
++            )
++        if shards:
++            logger.debug(
++                "Ignoring JSONL producer sidecars in %s: %s", directory, ignored
++            )
++    return shards
+ 
+ 
+ @dataclass
+@@ -913,9 +960,15 @@ class JsonlTokenReplayFeatureStore:
+ 
+     def _resolve_jsonl_files(self) -> list[Path]:
+         if self.path.is_file():
++            if _is_jsonl_sidecar(self.path):
++                raise ValueError(
++                    "A JSONL producer sidecar cannot be used as training input: "
++                    f"{self.path}. Pass the training shard instead, or point "
++                    "feature_store.path at the directory so sidecars are filtered."
++                )
+             return [self.path]
+         if self.path.is_dir():
+-            files = sorted(self.path.glob("*.jsonl"))
++            files = discover_jsonl_shards(self.path)
+             if files:
+                 return files
+         raise FileNotFoundError(f"No JSONL file found at {self.path}")
+diff --git a/verl_speco/trainer/standalone_resume.py b/verl_speco/trainer/standalone_resume.py
+index 6211d476e6e034f84318f0f57faaf33779303f64..cedf6bf44716a9721709f563dbd248cc40d239de 100644
+--- a/verl_speco/trainer/standalone_resume.py
++++ b/verl_speco/trainer/standalone_resume.py
+@@ -31,6 +31,11 @@ from typing import Any, Callable, Iterable, Mapping
+ 
+ import torch
+ 
++from verl_speco.trainer.feature_store import (
++    discover_jsonl_shards,
++    is_jsonl_sidecar_name,
++)
++
+ RESUME_METADATA_NAME = "standalone_resume.json"
+ CONSUMED_SEQUENCE_NAME = "consumed_sequence_nos.pt"
+ CONSUMED_GZIP_NAME = "consumed_sequence_nos.i64.gz"
+@@ -318,7 +323,7 @@ def build_input_fingerprint(
+                 "files": fingerprints,
+                 "shards": shard_fingerprints,
+             }
+-        jsonl_files = sorted(input_path.glob("*.jsonl"))
++        jsonl_files = discover_jsonl_shards(input_path, require_shards=False)
+         if jsonl_files:
+             return {
+                 "path": str(input_path),
+@@ -329,7 +334,9 @@ def build_input_fingerprint(
+                 },
+             }
+         directory_files = sorted(
+-            file_path for file_path in input_path.rglob("*") if file_path.is_file()
++            file_path
++            for file_path in input_path.rglob("*")
++            if file_path.is_file() and not is_jsonl_sidecar_name(file_path.name)
+         )
+         return {
+             "path": str(input_path),
+@@ -989,7 +996,19 @@ def _file_content_fingerprint(file_path: Path) -> dict[str, Any]:
+ def _fingerprint_identity(fingerprint: dict[str, Any]) -> dict[str, Any]:
+     """Fields that must match on resume; the mount path is informational only."""
+ 
+-    return {key: value for key, value in fingerprint.items() if key != "path"}
++    identity = {key: value for key, value in fingerprint.items() if key != "path"}
++    if identity.get("format") == "jsonl_token_replay":
++        files = identity.get("files")
++        if isinstance(files, Mapping):
++            # Checkpoints written before sidecar filtering included producer
++            # logs in this map. They were never replay inputs, so removing them
++            # preserves the file digest identity without resuming wrong samples.
++            identity["files"] = {
++                name: value
++                for name, value in files.items()
++                if not is_jsonl_sidecar_name(name)
++            }
++    return identity
+ 
+ 
+ def validate_standalone_loader_config(
