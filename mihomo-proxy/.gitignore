@@ -1,0 +1,6 @@
+*.yaml
+*.yml
+*.log
+controller-secret
+mihomo.pid
+
