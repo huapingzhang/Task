@@ -254,7 +254,10 @@
 
 #### 1. PR #215 — 复用已拼接的 Context 特征，消除冗余切分与再拼接
 - **链接**：[#215](https://github.com/verl-project/verl-SpeCo/pull/215) `[trainer] refactor: reuse concatenated context features in DSpark`（Open）
-- **专属前置知识**：PyTorch 张量视图（View）与 `torch.cat` 内存分配。`view/split` 不占额外显存，但 `torch.cat` 一定会**新分配一块连续大显存并把所有输入拷贝一遍**。
+- **专属前置知识（详细拆解）**：
+  - **什么是张量视图（View / Split）？**：在 PyTorch 里对大张量做切片或 `split`，只是返回一个“换了指针和步长的新外壳”，**不会在显存里复制数据**，几乎零开销。
+  - **为什么 `torch.cat` 很贵？**：和 `split` 相反，`torch.cat([t1, t2, ...], dim=-1)` 必须向显存重新申请一块**完整的连续新内存**，然后把所有小张量逐字节拷贝进去。
+  - **DFlash/DSpark 的 Context Projector 在干嘛？**：Target 模型会吐出多层（比如 5 层，每层 4096 维）特征；在喂给 Drafter 之前，需要把它们在最后一维拼成 `20,480` 维，再过一个 `Linear + RMSNorm` 压缩降维。既然训练 batch 里本来就已经拼好了，先拆成 list 再 `cat` 回去就纯属“脱裤子放屁”式的 1.25 GiB 内存浪费。
 - **痛点**：DSpark 训练 batch 里原本就已经按投影顺序存好了拼接后的多层 Target 特征；但旧代码先把它拆成 per-layer 视图列表，再传给 `DFlashDraftModel.extract_context_feature`，里面又用 `torch.cat` 拼回去。在 `B=1, L=32K, 特征宽=20,480 (BF16)` 时，这步无意义的重拼白白分配并拷贝了 **1.25 GiB** 缓冲区。
 - **技术点**：
   - 让 `DFlashDraftModel.extract_context_feature` 同时支持接收**已拼接的 3D Tensor** 和原有的 per-layer list。
@@ -264,7 +267,11 @@
 
 #### 2. PR #227 — 跨 Decoder 层共享 DFlash RoPE 缓存（支持多设备懒加载）
 - **链接**：[#227](https://github.com/verl-project/verl-SpeCo/pull/227) `[model] refactor: share the DFlash RoPE cache across decoder layers`（Open）
-- **专属前置知识**：`register_buffer(..., persistent=False)`（不存入权重文件的运行时缓存）、多设备模型并行下的跨卡拷贝开销、Autocast 下 FP32 位置精度保护。
+- **专属前置知识（详细拆解）**：
+  - **RoPE 缓存（`cos_cached` / `sin_cached`）**：RoPE 旋转角度只跟位置序号 $m$ 和固定频率 $\theta$ 有关，与输入内容无关。为了不每次前向都重新算三角函数，模型会预先算好两张 `[最大序列长度, head_dim]` 的表存起来。
+  - **`register_buffer(..., persistent=False)`**：PyTorch 里把不需要训练更新、也不需要写进硬盘 `.safetensors`/`.pt` 权重文件的运行时缓存注册为“非持久化 Buffer”。
+  - **为什么长序列 RoPE 必须在 FP32 下计算？**：在 `BF16` 下，位置编号 $m$ 到了几万甚至几十万时，低位小数精度不够用，做三角函数旋转会出现严重的“位置舍入误差”（不同位置撞到同一个角度上）。所以必须用 **FP32** 算好表，临到算 Attention 前才按需转成 `query.dtype`（BF16）。
+  - **多设备懒加载（Per-Device Cache）**：如果 Decoder 的不同层被切到了不同卡上，缓存若只放在卡 0 上，每次卡 1 算前向都要跨卡拷贝整张表。在每张用到的卡上按需（懒加载）各存一份基准精度表，就能彻底消除跨卡搬运。
 - **痛点**：此前 DFlash 每个 Decoder 层都各自维护一份一模一样的 RoPE `cos/sin` 缓存；当模型层分布在不同设备上时，还可能触发每层前向都从主设备把整张缓存表拷贝到当前设备。
 - **技术点**：
   - 在 `DFlashDraftModel` 上分配**唯一一份** non-persistent RoPE 缓存供所有 `DFlashAttention` 层共享（自动跳过非 DFlash 层如测试替身）。
@@ -274,7 +281,10 @@
 
 #### 3. PR #228 — DFlash 全词表 Cross-Entropy 分块重计算（Chunked Loss Replay）
 - **链接**：[#228](https://github.com/verl-project/verl-SpeCo/pull/228) `[trainer] feat: replay DFlash vocabulary loss in chunks`（Open）
-- **专属前置知识**：Activation / Loss Replay（前向算指标不留大图，反向按块重算 Linear + CE）。
+- **专属前置知识（详细拆解）**：
+  - **为什么算全词表 Loss 是显存杀手？**：Linear 输出层（LM Head）要把隐藏向量 `[N_tokens, H]` 投影到 `[N_tokens, Vocab]`（例如 $16,384 \times 150,000$）。光这一张 `FP32` 的 Logits + LogSoftmax 矩阵就要占 **10+ GiB**，而且 PyTorch 默认要把它一直留到反向传播算完梯度才能释放。
+  - **什么是 Chunked Replay（分块重放/重计算）？**：把 `N_tokens` 按行切成很多小块（如每块 512 行）。**前向时**，一块一块地算投影和 Loss，算出标量 Loss 后就把这一块的巨大 Logits 扔掉；**反向时**，再按块重新做一次小矩阵投影并立刻算出这一块的梯度累加起来。这样峰值显存只和 `chunk_size` 成正比，和总 token 数无关。
+  - **什么是 DFlash2 Selector？**：DFlash2 在算完词表打分后会挑出 top-k 候选，做诊断或辅助训练。PR 里把 `detached`（切断梯度追踪）的候选传给它，这样反向重放时就不需要把 selector 的计算也重跑一遍，省算力。
 - **痛点**：DFlash / DFlash2 在全词表交叉熵训练时，会把完整的 `[有效行数, 词表大小]` logits 张量一直保留到反向传播结束，显存极易爆炸。
 - **技术点**：
   - 新增开关 `loss_recompute: true` 与 `loss_chunk_size`（小于 32 在 rank 0 打 warning），并设定触发阈值 `loss_recompute_min_rows`（默认 1,792）及可选 `loss_recompute_min_bytes`（按 `rows * vocab * (logit_dtype_size + 4)` 估算触发下限）。
@@ -285,7 +295,11 @@
 
 #### 4. PR #229 — DFlash 共享 Decoder 激活检查点（Activation Checkpointing）
 - **链接**：[#229](https://github.com/verl-project/verl-SpeCo/pull/229) `[model,trainer] feat: checkpoint shared DFlash decoder activations`（Open）
-- **专属前置知识**：Non-reentrant PyTorch Checkpointing，以及它对位置参数（positional tensor）的设备推断要求。
+- **专属前置知识（详细拆解）**：
+  - **为什么多层 Decoder 吃显存？**：Transformer 每一层都会产生 Q/K/V、Attention 权重、FFN 中间层激活值。层数越多、序列越长，前向存下来的激活值就线性暴涨。
+  - **Non-reentrant Checkpointing（`use_reentrant=False`）**：前向时利用 PyTorch 的 Saved Tensor Hooks 只记住每层输入、扔掉层内大激活；反向时在同一个外层 `autograd` 引擎里按需重跑该层前向。相比旧版 `use_reentrant=True`（会在反向里嵌套第二套 autograd 引擎），它**不会在输入无梯度时丢失权重梯度**，也更兼容 DDP / FSDP2。
+  - **为什么 Eval / `no_grad` 不开 Checkpointing？**：推理或验证时根本不做反向传播，本来就不会存激活值，开了反而白白影响结构。
+  - **为什么位置参数要传 Tensor？**：`torch.utils.checkpoint` 需要从位置参数里找第一个 Tensor 来确定当前运行在哪个加速器设备（CUDA / Ascend NPU），以便正确保存/恢复随机数状态（RNG state）。
 - **痛点**：长序列下，DFlash 共享 Decoder 多层 Transformer 的前向激活值占用大量显存。
 - **技术点**：
   - 新增配置 `actor_rollout_ref.rollout.drafter.training.enable_drafter_gradient_checkpointing`（默认 `false`），统一接入 DFlash、DFlash2、DSpark 和 Domino。
@@ -295,7 +309,11 @@
 
 #### 5. PR #233 — DFlash Target Context CPU 卸载与分块流式投影
 - **链接**：[#233](https://github.com/verl-project/verl-SpeCo/pull/233) `[model,trainer] feat: stream DFlash target context from CPU`（Open）
-- **专属前置知识**：Host（CPU）与 Device（NPU/GPU）内存隔离、分块 `F.linear` 下的 autocast 语义保持（输出 dtype、低精度反向操作数及回转规则）。
+- **专属前置知识（详细拆解）**：
+  - **为什么未投影的 Context 那么大？**：Target 模型选出来的 5 层特征拼在一起宽达 `25,600`，在 256K 长度下光是原始输入张量就有 **12.5 GiB**；但经过 `Linear` 投影压缩到 `5,120` 维后，体积直接缩小成 1/5（约 2.5 GiB）。
+  - **CPU Offload + Streaming（卸载与流式分块）**：让那 12.5 GiB 的“庞然大物”待在主机 CPU 内存里，只把很小的 `token_ids` 和 `masks` 放卡上；需要做投影时，每次从 CPU 切一小块（如 `16,384` tokens）搬上卡算完 `Linear`，卡上只攒压缩后的 2.5 GiB 结果，用完这块立刻释放。
+  - **为什么不能同时开 Device Prefetch？**：如果开了设备预取（Prefetch），框架会提前把下一批整包 12.5 GiB 数据拉进显存，直接把 Offload 省下来的显存又吃爆了。
+  - **Autocast 语义对齐**：分块调 `F.linear` 时必须保证输出 dtype、低精度反向操作数和卡上整包运行完全一致，不能因为切块或跨设备搬运导致精度跑偏。
 - **痛点**：256K tokens（262,144）下，5 层宽度为 5,120 的 BF16 Target 特征拼接起来占 **12.5 GiB**，还没开始算 Draft 模型就已经把加速器显存吃掉一大块。
 - **技术点**：
   - 新增可选配置 `dflash_context_cpu_offload: true` 和 `dflash_context_projection_chunk_size: 16384`（默认关闭，需配合 `dflash_aux` 且关闭 device prefetch）。
@@ -305,7 +323,10 @@
 
 #### 6. PR #243 — 裁剪 DFlash / DSpark 滑动窗口注意力下用不到的前缀上下文
 - **链接**：[#243](https://github.com/verl-project/verl-SpeCo/pull/243) `[perf,model] feat: trim unused sliding-window context for DFlash and DSpark`（Open）
-- **专属前置知识**：Sliding Window Attention（SWA）的感受野上界、局部 mask 索引 vs 绝对 RoPE 位置索引的解耦。
+- **专属前置知识（详细拆解）**：
+  - **SWA（Sliding Window Attention，滑动窗口注意力）**：限制每个位置最多只能往前看 $W$ 个 token。如果所有 Draft 层都是有限窗口 $W$，且所有活跃锚点都在序列第 30,000 个 token 之后（例如长 Prompt 在前、短回答在末尾），那么 `30,000 - W` 之前的所有前缀 token **在数学上绝对不可能被任何活跃锚点注意到**，算它们的投影和 K/V 纯属白算。
+  - **局部 Mask 索引 vs 绝对 RoPE 位置（门牌号）**：把前面无用前缀整段切掉后，序列变短了，Attention Mask 里的下标自然要减去切掉的长度（变成新序列里的局部下标）；**但每个 token 的 RoPE 绝对位置（Position ID）绝对不能减**！因为 RoPE 编码的是它在原长文本里的真实位置“门牌号”，改了门牌号位置编码就全乱了。
+  - **为什么有混合全注意力层就不能裁？**：只要有一层是 Full Attention（窗口无限），这一层就能从第 30,000 个 token 一眼望回第 0 个 token，前缀就不是“绝对无用”的，必须自动回退全上下文路径。
 - **痛点**：长文本训练时，有效监督的回复 token 通常都在序列末尾。DFlash/DSpark 原本不管三七二十一先把整条序列的 Target hidden states 全做拼接和投影，再算每层 K/V 投影和 attention mask。当所有 Draft 层都是有限窗口 SWA 时，早于 `最早活跃锚点 - 最大有效窗口` 的前缀 token **根本不可能被任何活跃块看到**。
 - **技术点**：
   - 在锚点采样完成后，计算出公共的“无用前缀长度”，在进入拼接与投影前直接对 Target hidden states（兼容 per-layer list 和预拼接 3D Tensor）进行切片裁剪。
@@ -315,7 +336,10 @@
 
 #### 7. PR #245 — 跳过 DFlash / DSpark 中的非活跃（Inactive）草稿块
 - **链接**：[#245](https://github.com/verl-project/verl-SpeCo/pull/245) `[perf] feat: skip inactive draft blocks in DFlash and DSpark`（Open）
-- **专属前置知识**：固定预算锚点采样（`num_anchors * block_size`）、`index_select` 稀疏压缩、分布式 DDP/FSDP2 对空 batch 的通信图对齐（Dummy Anchor）。
+- **专属前置知识（详细拆解）**：
+  - **固定预算锚点采样（`num_anchors * block_size`）**：为了张量形状规整，训练器会给每条样本固定分配 `num_anchors` 个锚点名额。但遇到短回复、多轮稀疏监督或 `opd_trace` 过滤时，很多锚点根本没有监督信号（`block_keep_mask == False`），属于“空跑”。
+  - **Zero-copy 切片 vs `index_select`**：如果有效锚点刚好集中在最前面 `[0, end)`，用 `[:, :end]` 切片是**零拷贝**的（不申请新显存）；如果有效锚点东一个西一个分散着，就需要把全 batch 活跃列的并集抽出来，用 `index_select` 重排压缩。
+  - **为什么全空时要留 1 个 Dummy Anchor（伪锚点）？**：在 DDP / FSDP2 多卡分布式训练中，所有卡（Rank）必须执行完全相同的计算与集合通信（AllReduce）。如果某张卡因为这批数据全无效而直接“跳过整个前向”，它就不会参与这一步的参数梯度同步，其他卡就会永久卡死等它（Hang）。保留 1 个 mask 为 `False` 的伪锚点，既算得极快，又能保住通信图一致。
 - **痛点**：训练时每个样本都会按固定 `num_anchors` 预算生成 `num_anchors * block_size` 的噪声序列跑完整前向和 Loss。但在短回复、稀疏多轮监督、`opd_trace` 过滤或某些卡上监督为空时，大量锚点块的 `block_keep_mask == False`，却白白耗费全套计算和激活显存。
 - **技术点**：
   - 新增 `DFlashTrainingModel._compact_active_anchors`，在 `block_keep_mask` 确定后立即压缩（同时压缩 `DraftOPDObjective` 开启时的 `observed, visible, rejected` 张量）：
@@ -330,7 +354,10 @@
 
 #### 8. PR #240 — 降低 EAGLE3 蒸馏峰值显存（分块软交叉熵 + 局部词表投影 + 消除 D2H 同步）
 - **链接**：[#240](https://github.com/verl-project/verl-SpeCo/pull/240) `[perf,trainer] feat: reduce EAGLE distillation peak memory`（Open）
-- **专属前置知识**：软交叉熵（Soft Cross-Entropy）、Draft 词表映射（`t2d`）、D2H（Device-to-Host）同步开销。
+- **专属前置知识（详细拆解）**：
+  - **Soft Cross-Entropy（软交叉熵蒸馏）**：不同于普通 CE 只看 1 个整数标签，EAGLE3 蒸馏要对齐老师（Target）和学生（Draft）在整个词表上的概率分布（$-\sum P_{\text{teacher}} \log P_{\text{draft}}$），所以两边都要处理 `[N, Vocab]` 的大矩阵，显存极容易爆。
+  - **Draft 词表裁剪与 `t2d`（Target-to-Draft）映射**：Target 词表常有 128K+，但 Draft 只预测最常用的 32K 词。旧做法可能先用完整 Teacher Head 算出 128K 维度再挑出这 32K；更省的做法是**直接把 Teacher Head 权重矩阵里对应 `t2d` 的 32K 行抽出来做投影**，从源头省掉 3/4 的计算和显存。
+  - **D2H（Device-to-Host）隐式同步**：如果在训练循环里从卡上张量读取一个值（比如 `.item()` 检查词表大小），CPU 必须停下来等 NPU/GPU 把前面所有排队算子跑完，严重拖慢整体吞吐。把静态配置缓存在 Python 侧就能消除这种同步停顿。
 - **痛点**：EAGLE3 蒸馏时，Teacher 和 Draft 都要算出词表概率分布做 Soft CE，大词表+长序列下激活和临时缓冲区极高，且存在隐式同步与冗余存储。
 - **技术点**：
   - **分块 Soft CE**：以最大 512 个 token 位置为一块计算 dense soft cross-entropy（每块内部仍在完整 Draft 词表上做归一化），反向复用原始 teacher 概率并只保存 log 概率。
@@ -344,7 +371,10 @@
 
 #### 9. PR #242 — 单步 EAGLE3 使用隐式因果 SDPA（`is_causal=True`）
 - **链接**：[#242](https://github.com/verl-project/verl-SpeCo/pull/242) `[perf,model] feat: use implicit causal SDPA for single-step EAGLE3`（Open）
-- **专属前置知识**：$O(L^2)$ 显式浮点 Attention Mask vs SDPA `is_causal=True` 融合路径。
+- **专属前置知识（详细拆解）**：
+  - **显式 $O(L^2)$ Attention Mask 的代价**：如果手动画一个 `[Batch, 1, L, L]` 的下三角浮点矩阵（上三角填 `-inf`，下三角填 `0`）传给 `F.scaled_dot_product_attention`（SDPA），当 $L=16384$ 时，光是这张掩码矩阵就要占掉上 GB 显存，且很多底层融合注意力算子看到自定义浮点 Mask 就会“退避”，无法走最快的因果融合内核。
+  - **`is_causal=True`（隐式因果掩码）**：告诉 SDPA“我这就是标准的左下三角因果注意力，没有别的挖空或 padding”，底层算子在片上计算时直接按坐标跳过上三角，**零额外显存、直接走融合加速**。
+  - **为什么多步（`TTT > 1`）或有 padding 时不能随便开？**：一旦有 padding（末尾补 0）或者多步树状展开（`TTT > 1`），注意力形状就不再是纯粹的规则下三角，必须回退到显式 Mask 才能保证算对。
 - **痛点**：默认 EAGLE3 SDPA 后端即使在单步预测（`TTT=1`）、无 `past_key_value` 缓存且无额外被 mask 掉的 token 时，依然显式构造 $O(L^2)$ 大小的浮点因果掩码，既占显存又阻碍底层融合注意力算子生效。
 - **技术点**：
   - 当满足 `TTT=1`、无 past cache、且输入无额外 masked positions 时，自动切到 `is_causal=True` 隐式因果注意力，省去 $O(L^2)$ 掩码。
@@ -357,7 +387,10 @@
 
 #### 10. PR #235 — 支持 YaRN RoPE 进行 DFlash 草稿模型训练
 - **链接**：[#235](https://github.com/verl-project/verl-SpeCo/pull/235) `[model] feat: support YaRN RoPE for DFlash drafter training`（Open）
-- **专属前置知识**：YaRN 长上下文外推原理、`rope_scaling` 配置规范、`original_max_position_embeddings` 默认语义。
+- **专属前置知识（详细拆解）**：
+  - **为什么普通 RoPE 超长后会崩？**：模型预训练时只见过 0 ~ `original_max_position_embeddings`（比如 32K）的旋转角度；一旦推理/训练到了 128K，低频维度的旋转角度超出了训练分布，注意力就会紊乱。
+  - **YaRN（Yet another RoPE extensioN）怎么救？**：它把 RoPE 的频率维度按波长分成三段——高频（管相邻几个字的局部关系，几乎不缩放）、低频（管超长距离的全局关系，按比例压缩拉回训练区间内）和中间平滑过渡段；同时给注意力打分乘上一个温度缩放因子（`attention_factor` / `mscale`）来补偿熵增。
+  - **配置兼容（`rope_scaling` 与 `original_max_position_embeddings`）**：Hugging Face `config.json` 历史上把缩放参数写在 `rope_scaling` 字段里，有些旧配置会漏写 `original_max_position_embeddings`，Transformers 的标准做法是缺省时回退到 `max_position_embeddings`。
 - **痛点**：DFlash / DFlash2 / DSpark 共享同一个骨干网络。一些开源检查点（如 `RadixArk/Qwen3.8-27B-DSpark`）在 `config.json` 中声明了 YaRN 位置编码缩放，但训练骨干此前只打警告却仍按普通 RoPE 计算，导致训练与推理位置编码不一致。
 - **技术点**：
   - 保留并向注意力层透传草稿模型的 RoPE 配置（兼容旧版 `rope_scaling` 写法）；若旧版 YaRN 配置缺省 `original_max_position_embeddings`，按 Transformers `standardize_rope_params()` 语义默认回退到 `max_position_embeddings`。
@@ -371,7 +404,10 @@
 
 #### 11. PR #212 — 降低 Hidden-State 数值清洗（Sanitization）时的峰值临时显存
 - **链接**：[#212](https://github.com/verl-project/verl-SpeCo/pull/212) `[trainer] refactor: reduce peak temporary memory in hidden-state sanitization`（**已 Merged**）
-- **专属前置知识**：`torch.aminmax` / `torch.amin` / `torch.amax` 归约算子、`torch.nan_to_num` 的 out-of-place 分配特性、in-place `clamp_` 安全性。
+- **专属前置知识（详细拆解）**：
+  - **什么是 Sanitization（数值清洗）？**：大模型生成的 hidden states 偶尔会出现 `NaN`、`Inf` 或超大异常尖刺值，直接喂给草稿模型会把梯度炸飞，所以训练前要先做 `nan_to_num` 和阈值裁剪（clipping）。
+  - **为什么旧写法暴涨 5 倍临时显存？**：输入是 `BF16`（2 字节），旧代码先 `.float()` 整张表转成 `FP32`（4 字节），再 `.abs()` 复制一张绝对值 `FP32` 表（又 4 字节），瞬间多出好几个 GiB。
+  - **极值归约（`aminmax`）+ 原地修改（In-place `clamp_`）**：只要沿着特征维先用 `torch.aminmax` 算出每个 token 的 `[min, max]`（体积缩小几千倍），**只把这两个小向量转 FP32 检查是否越界**；而且因为已验证 `torch.nan_to_num` 在 CPU/NPU 上一定会新开一块输出内存（out-of-place），对这块新内存直接做原地 `clamp_()` 既零额外显存，又绝不会污染调用方传进来的原始张量。
 - **痛点**：对 Target 传来的 hidden states 做异常值裁剪（clipping）时，旧代码把**整个** BF16/FP16 大张量整体转成 FP32，并额外物化一个完整大小的绝对值（`abs()`）张量，再检查是否越界。在 64K 序列、24,576 特征维度下光这一步就多吃十几 GiB 显存。
 - **技术点**：
   - 当输入为 BF16/FP16、开启 clipping、总元素数 > 8M 且每 token 特征 >= 4,096 时启用快路径：
@@ -390,7 +426,9 @@
 
 #### 12. PR #198 — 保持 DSpark 家族 Checkpoint 元数据（Provenance）一致性
 - **链接**：[#198](https://github.com/verl-project/verl-SpeCo/pull/198) `[trainer,ckpt] fix: keep DSpark-family checkpoint metadata consistent`（Open）
-- **专属前置知识**：模型包装解包（DDP `.module`、`torch.compile` `._orig_mod`、`draft_model` 嵌套）、训练元数据多层同步优先级。
+- **专属前置知识（详细拆解）**：
+  - **为什么模型会被包成“俄罗斯套娃”？**：PyTorch 训练时，原始模型经常被外层框架包上好几层壳——比如 DDP 包一层变成 `model.module`，`torch.compile` 再包一层变成 `model._orig_mod`，训练包装器又包一层 `draft_model`。想读到真实运行中的配置，必须一层层剥壳解包（Unwrap）。
+  - **什么是 Provenance（元数据溯源）？**：保存 Checkpoint 时，除了权重文件，还会写出 `config.json` 和训练 sidecar 记录本次训练的超参（如 loss 系数、`block_size`、`num_anchors`、Confidence Head 结构）。如果从旧 Checkpoint 热启动并覆盖了超参，却没从活着的模型里把新值同步写回去，下游部署或续训就会读到过期的“假配置”。
 - **痛点**：独立 DSpark 系列训练时，启动器会用新配置覆盖运行中的模型；但如果从已有 Drafter Checkpoint 启动，导出的元数据可能会残留源 Checkpoint 里过期的 loss 系数、旧 Confidence Head 拓扑结构或过期训练参数。
 - **技术点**：
   - 穿透 `module` / `_orig_mod` / `draft_model` 及其嵌套组合，从活着的训练模型中实时解析完整 loss recipe（拒绝不完整或冲突的包装，发出警告而非静默沿用旧元数据）以及 `block_size`、`num_anchors` 等运行时元数据（覆盖 DSpark、DSV4-DSpark、Domino、DFlash2）。
@@ -399,7 +437,9 @@
 
 #### 13. PR #204 — JSONL 数据发现与断点续训指纹忽略 Producer/Consumer Sidecar 文件
 - **链接**：[#204](https://github.com/verl-project/verl-SpeCo/pull/204) `[data] fix: ignore producer/consumer sidecars in JSONL discovery and resume`（Open）
-- **专属前置知识**：目录型数据集发现（Glob）、Sidecar 日志文件、断点续训（Resume）数据指纹校验。
+- **专属前置知识（详细拆解）**：
+  - **JSONL（JSON Lines）分片与 Sidecar（伴生文件）**：离线造数据时，每行一个 JSON 样本存进 `shard_001.jsonl`；同时流水线会在同目录下生成状态伴生文件——失败请求写 `*.errors.jsonl`、被过滤的写 `*.discarded.jsonl`、消费进度写 `*.committed.jsonl`。它们都以 `.jsonl` 结尾，但**绝对不能当训练样本读**。
+  - **断点续训指纹（Resume Fingerprint）**：训练意外中断后重跑，训练器会对“输入数据分片列表和大小/修改时间”算一个哈希指纹，确认数据集没被篡改才允许接着上次的 step 继续训。如果把 sidecar 也算进指纹里，哪怕只是日志追加了几行，续训也会报错拒绝恢复。
 - **痛点**：数据生成和消费流程会写出 `.errors.jsonl`、`.discarded.jsonl` 和预留的 `.committed.jsonl`。它们都匹配 `*.jsonl`，导致目录模式 `JsonlTokenReplayFeatureStore` 把日志当成训练样本索引并在后续报 `KeyError`；同时续训指纹校验也会因 sidecar 增删或追加而误判数据变化导致拒绝续训。
 - **技术点**：
   - 统一 sidecar 后缀判定函数（仅基于完整文件名后缀匹配，保留如 `samples.errors.jsonl.backup.jsonl` 这种中间包含字样的合法分片）。
@@ -409,7 +449,10 @@
 
 #### 14. PR #237 — 修复 Python 3.10 下 Checkpoint 保存与异步收尾超时失效问题
 - **链接**：[#237](https://github.com/verl-project/verl-SpeCo/pull/237) `[trainer,ckpt] fix: keep checkpoint save/finalization timeouts working on Python 3.10`（Open）
-- **专属前置知识**：Python 3.10 vs 3.11+ 中 `concurrent.futures.TimeoutError` 与内置 `TimeoutError` 的继承/别名差异。
+- **专属前置知识（详细拆解）**：
+  - **异步保存（Async Checkpoint / Finalization）**：保存几十 GB 的模型权重很慢，所以训练器常把写盘任务丢给后台线程池（`concurrent.futures.Future`），主线程只设一个 `timeout` 等待它完成。
+  - **Python 3.10 的历史暗坑**：在 Python 3.11+ 里，`concurrent.futures.TimeoutError` 其实就是内置 `TimeoutError`（两者是同一个类）；但在 **Python 3.10** 里，`concurrent.futures.TimeoutError` 和内置 `TimeoutError` 是**两个毫无继承关系的独立类**！所以在 3.12 的 CI 上 `except TimeoutError:` 能正常抓到超时，一到用户实际的 3.10 环境就会直接漏抓崩溃。
+  - **为什么不能把已完成的任务错误也转成 TimeoutError？**：如果后台写盘任务本身因为磁盘/网络超时抛了异常，那是“任务自己失败了”，而不是“主线程等它超时了”，必须原样重抛保留现场。
 - **痛点**：仓库 `pyproject.toml` 声明支持 `>=3.10`，但 CI 跑在 Python 3.12（两类相同）。在 Python 3.10 下，`Future.result(timeout=...)` 抛出的是 `concurrent.futures.TimeoutError`，导致代码里 `except TimeoutError:` 全部漏抓，进而破坏 `AsyncBatchFinalizer` 的超时熔断围栏以及 `save_checkpoint` 的异常契约。
 - **技术点**：
   - 新增 `verl_speco/utils/futures.py::result_with_timeout()`：仅将真正的等待超时统一转换为内置 `TimeoutError`（保留原始异常为 `__cause__`）；若 Future 已完成，则原样重抛任务自身抛出的异常（不把后台 I/O 自身超时误改写为等待超时）。
