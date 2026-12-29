@@ -95,7 +95,7 @@
 4. **流水线并行（PP, Pipeline Parallelism）**：
    * 把模型的不同层切分到不同 GPU 上（如卡 0 负责第 1～20 层，卡 1 负责第 21～40 层），像工厂流水线一样接力计算。
 5. **3D 并行（PTD Parallelism）**：
-   * 同时组合 **PP（`p`）、TP（`t`）、DP（`d`）**，总卡数 $N = p \times t \times d$。Megatron-LM 等框架即采用此架构。
+   * 同时组合 **PP（`p`）、TP（`t`）、DP（`d`）**，总卡数 $N = p \times t \times d$ 。Megatron-LM 等框架即采用此架构。
 
 ### 1.6 核心矛盾：Actor“生成阶段”与“训练阶段”的冰火两重天
 同一个 **Actor 模型**，在一轮 RLHF 中先后干两件硬件特性完全相反的活：
@@ -122,7 +122,7 @@
 > **译文**：我们提出了 **HybridFlow**，以混合方式结合单控制器与多控制器范式，从而实现 RLHF 数据流的灵活表达与高效执行。我们精心设计了一套**分层 API**，将复杂 RLHF 数据流中的计算与数据依赖解耦并封装起来，从而实现高效的操作编排以支持各类 RLHF 算法，并将计算灵活映射到不同的设备上。
 >
 > **原文 4**：*We further design a 3D-HybridEngine for efficient actor model resharding between training and generation phases, with zero memory redundancy and significantly reduced communication overhead. Our experimental results demonstrate $1.53\times \sim 20.57\times$ throughput improvement when running various RLHF algorithms using HybridFlow, as compared with state-of-the-art baselines.*  
-> **译文**：此外，我们进一步设计了 **3D-HybridEngine**，用于在训练阶段与生成阶段之间高效地对 Actor 模型进行重分片，实现**零内存冗余**并显著降低通信开销。实验结果表明，与当前最先进的基线系统相比，使用 HybridFlow 运行多种 RLHF 算法时，吞吐量提升了 **$1.53\times \sim 20.57\times$**。
+> **译文**：此外，我们进一步设计了 **3D-HybridEngine**，用于在训练阶段与生成阶段之间高效地对 Actor 模型进行重分片，实现**零内存冗余**并显著降低通信开销。实验结果表明，与当前最先进的基线系统相比，使用 HybridFlow 运行多种 RLHF 算法时，吞吐量提升了 **1.53× ~ 20.57×**。
 
 ---
 
@@ -139,8 +139,8 @@
   * **② Preparation（准备阶段）**：各个评估模型并行或依次做单次前向计算（`Fwd`），准备训练所需信号。
   * **③ Training（训练阶段）**：更新需要学习的模型参数。
 * **三种算法的拓扑差异**：
-  * **(a) PPO**：最经典结构。① Actor 生成 $\rightarrow$ ② Ref、RM、Critic 各自前向计算 $\rightarrow$ ③ Actor 和 Critic 一起训练更新。
-  * **(b) Safe-RLHF**：为了兼顾“有用性”和“安全性”，在阶段 ② 多了一个紫色的 **Cost Fwd**（安全代价模型前向）；在阶段 ③ 多了一个 **Actor Fwd** 用来计算预训练损失 $\mathcal{L}_{ptx}$（防止对齐后通用能力退化），再送入 Actor Training。
+  * **(a) PPO**：最经典结构。① Actor 生成 → ② Ref、RM、Critic 各自前向计算 → ③ Actor 和 Critic 一起训练更新。
+  * **(b) Safe-RLHF**：为了兼顾“有用性”和“安全性”，在阶段 ② 多了一个紫色的 **Cost Fwd**（安全代价模型前向）；在阶段 ③ 多了一个 **Actor Fwd** 用来计算预训练损失 $L_{\text{ptx}}$ （防止对齐后通用能力退化），再送入 Actor Training。
   * **(c) ReMax**：为了省掉庞大的 Critic 模型，阶段 ③ 只有 Actor Training；但在阶段 ① 多出了**第二个 Actor Gen**（一个用采样解码生成回答，另一个用贪心解码 `do_sample=False` 生成基线回答），然后各自送入 RM Fwd 打分对比。
 
 **核心结论**：不同 RLHF 算法的节点数和连线关系差异很大，系统必须具备极强的数据流表达灵活性。
@@ -306,11 +306,14 @@
 
 论文定义了两套 3D 并行符号：
 * **训练阶段（`p-t-d`）**：$p$ 个流水线阶段、$t$ 个张量分片、$d$ 个训练数据并行副本，满足：
-  $$N_a = p \times t \times d$$
-* **生成阶段（`p_g-t_g-d_g-d`）**：$p_g$ 个生成流水线阶段、$t_g$ 个生成张量分片，以及新引入的**微数据并行组大小 $d_g$（Micro Data-Parallel Group）**。每个训练 DP 副本在生成阶段会被拆分成 $d_g$ 个独立的微数据并行副本，从而满足：
-  $$N_a = p_g \times t_g \times d_g \times d \implies d_g = \frac{p \cdot t}{p_g \cdot t_g}$$
 
-> **直觉例子**：假设 $N_a = 8$ 张卡，训练时用 `1-4-2`（$p=1, t=4, d=2$），生成时想用更小的 TP 来提高并发，设 `p_g=1, t_g=2`。代入公式得 $d_g = \frac{1 \times 4}{1 \times 2} = 2$。于是生成的并行配置就是 `1-2-2-2`：原本的 2 个训练 DP 副本，变成了 $2 \times 2 = 4$ 个独立生成副本，同时处理 4 份微批次（micro-batch）的 Prompt！
+$$N_a = p \times t \times d$$
+
+* **生成阶段（`p_g-t_g-d_g-d`）**：$p_g$ 个生成流水线阶段、$t_g$ 个生成张量分片，以及新引入的**微数据并行组大小** $d_g$ （Micro Data-Parallel Group）。每个训练 DP 副本在生成阶段会被拆分成 $d_g$ 个独立的微数据并行副本，从而满足：
+
+$$N_a = p_g \times t_g \times d_g \times d \implies d_g = \frac{p \cdot t}{p_g \cdot t_g}$$
+
+> **直觉例子**：假设 $N_a = 8$ 张卡，训练时用 `1-4-2`（ `p=1, t=4, d=2` ），生成时想用更小的 TP 来提高并发，设 `p_g=1, t_g=2`。代入公式得 $d_g = (1 \times 4) / (1 \times 2) = 2$ 。于是生成的并行配置就是 `1-2-2-2`：原本的 2 个训练 DP 副本，变成了 `2 × 2 = 4` 个独立生成副本，同时处理 4 份微批次（micro-batch）的 Prompt！
 
 ### 5.2 【原图精讲】Figure 7：3D-HybridEngine 单轮迭代 5 步工作流
 
@@ -343,8 +346,8 @@
   2. **存在显存冗余（图中灰色块）**：G2、G3、G6、G7 在生成期间还不得不额外占着灰色显存，专门用来备份它们原来的训练权重，否则训练时权重就丢了！
 
 #### 再看图 (b) HybridFlow（优化后的跨步分组如何实现“零冗余”？）
-HybridFlow 巧妙改变了生成阶段 TP/PP 组的选卡规则——**按步长 $\frac{t}{t_g}$ 隔位选卡形成生成 TP 组，并沿着生成 TP 维度连续选卡形成 Micro-DP 组**：
-* 在图中 $\frac{t}{t_g} = \frac{4}{2} = 2$，于是生成 TP 组变成 **`[G1, G3]`、`[G2, G4]`、`[G5, G7]`、`[G6, G8]`**（虚线连接）；而 Micro-DP 组变成 **`[G1, G2]`、`[G3, G4]`、`[G5, G6]`、`[G7, G8]`**（彩色底框）。
+HybridFlow 巧妙改变了生成阶段 TP/PP 组的选卡规则——按步长 $t / t_g$ 隔位选卡形成生成 TP 组，并沿着生成 TP 维度连续选卡形成 Micro-DP 组：
+* 在图中 $t / t_g = 4 / 2 = 2$ ，于是生成 TP 组变成 **`[G1, G3]`、`[G2, G4]`、`[G5, G7]`、`[G6, G8]`**（虚线连接）；而 Micro-DP 组变成 **`[G1, G2]`、`[G3, G4]`、`[G5, G6]`、`[G7, G8]`**（彩色底框）。
 * **奇迹发生了**：
   * 生成 TP 组 `[G1, G3]` 里，G1 训练时本来就存第 1 份（属于左半块），G3 本来就存第 3 份（属于右半块）！
   * 生成 TP 组 `[G2, G4]` 里，G2 本来就存第 2 份（属于左半块），G4 本来就存第 4 份（属于右半块）！
@@ -358,27 +361,27 @@ HybridFlow 巧妙改变了生成阶段 TP/PP 组的选卡规则——**按步长
 
 ![Table 2: Transition overhead between training and generation](./images/hybridflow/table2_transition_overhead.png)
 
-设 Actor 模型总参数量为 $M$，使用 $N_a = t \cdot p \cdot d$ 张 GPU。Table 2 精确量化了三种设计的开销对比：
+设 Actor 模型总参数量为 $M$ ，使用 $N_a = t \cdot p \cdot d$ 张 GPU。Table 2 精确量化了三种设计的开销对比：
 
 | 指标 | DeepSpeed-Chat | HybridFlow-V（朴素分组） | **HybridFlow（优化分组）** |
 | :--- | :---: | :---: | :---: |
-| **通信量（Comm. Vol）** | $\frac{tpd - 1}{tpd} M$ | $\frac{tp - 1}{tp} M$ | **$\frac{tp - t_g p_g}{t_g p_g t p} M$**（即 $\frac{d_g - 1}{tp} M$） |
-| **峰值权重显存（Peak Mem.）** | $M$ | $M$ | **$\frac{1}{t_g p_g} M$**（仅等于单卡生成分片大小） |
-| **冗余显存（Redundancy）** | $\frac{1}{tpd} M$ | $\frac{1}{tp} M$ | **$0$** |
+| **通信量（Comm. Vol）** | $\frac{tpd - 1}{tpd} M$ | $\frac{tp - 1}{tp} M$ | $\frac{tp - t_g p_g}{t_g p_g t p} M$ （即 $\frac{d_g - 1}{tp} M$ ） |
+| **峰值权重显存（Peak Mem.）** | $M$ | $M$ | $\frac{1}{t_g p_g} M$ （仅等于单卡生成分片大小） |
+| **冗余显存（Redundancy）** | $\frac{1}{tpd} M$ | $\frac{1}{tp} M$ | **0** |
 
-**代入数字感受一下差距**：假设 70B 模型（$M = 140\text{GB}$），训练用 $t=8, p=8$（$tp=64$），生成用 $t_g=8, p_g=1$（$t_g p_g = 8, d_g = 8$）：
-* DS-Chat 和 HybridFlow-V 每次切换每张卡峰值都要装下整整 **140GB** 的完整模型（极易 OOM，不得不拆成多层反复收集），通信量接近 $1 M$；
-* 而 **HybridFlow** 的单卡峰值显存只有 $\frac{1}{8} M = \mathbf{17.5\text{GB}}$，冗余显存为 **0**，通信量也缩小了约 **8 倍**！
+**代入数字感受一下差距**：假设 70B 模型（ `M = 140GB` ），训练用 `t=8, p=8` （ `tp=64` ），生成用 `t_g=8, p_g=1` （ `t_g * p_g = 8, d_g = 8` ）：
+* DS-Chat 和 HybridFlow-V 每次切换每张卡峰值都要装下整整 **140GB** 的完整模型（极易 OOM，不得不拆成多层反复收集），通信量接近 `1 × M`；
+* 而 **HybridFlow** 的单卡峰值显存只有 `1/8 × M = 17.5GB`，冗余显存为 **0**，通信量也缩小了约 **8 倍**！
 
 ---
 
 ## 第六部分：第 6～7 节精讲——自动设备映射算法与工程实现
 
 ### 6.1 Algorithm 1 & Algorithm 2：如何自动寻找最优 GPU 放置与并行策略？
-给定 RLHF 数据流图 $D$、包含 $k$ 个大模型 $[l_1, \dots, l_k]$、总 GPU 数 $N$ 和单卡显存容量 $Q$：
-1. **枚举放置方案（`get_placements`）**：对于 PPO 的 4 个模型，把 4 个模型划分到若干个共置组（Colocated Set）中，本质上是集合划分问题（Bell 数），共有 **$B_4 = 15$ 种合法放置方案**（从“4 个全部共置在 1 组卡上”到“4 个完全分离在 4 组卡上”）。
-2. **显存安全底线（`get_min_alloc`）**：对每种放置方案，计算每个共置组不发生 OOM 所需的最小 GPU 数量 $A_{min}$。
-3. **搜索设备分配与最优并行策略（`auto_parallel` / Algorithm 2）**：从 $A_{min}$ 开始枚举分配给各组的卡数 $A$；对组内每个模型遍历可行的 `(p, t, d)` 组合，利用解析性能模拟器 `simu`（分别针对训练、推理和生成建立的 Roofline/耗时模型）估算各阶段延迟。
+给定 RLHF 数据流图 $D$ 、包含 $k$ 个大模型 `[l_1, ..., l_k]` 、总 GPU 数 $N$ 和单卡显存容量 $Q$ ：
+1. **枚举放置方案（`get_placements`）**：对于 PPO 的 4 个模型，把 4 个模型划分到若干个共置组（Colocated Set）中，本质上是集合划分问题（Bell 数），共有 **15 种合法放置方案**（ $B_4 = 15$ ，从“4 个全部共置在 1 组卡上”到“4 个完全分离在 4 组卡上”）。
+2. **显存安全底线（`get_min_alloc`）**：对每种放置方案，计算每个共置组不发生 OOM 所需的最小 GPU 数量 $A_{\min}$ 。
+3. **搜索设备分配与最优并行策略（`auto_parallel` / Algorithm 2）**：从 $A_{\min}$ 开始枚举分配给各组的卡数 $A$ ；对组内每个模型遍历可行的 `(p, t, d)` 组合，利用解析性能模拟器 `simu`（分别针对训练、推理和生成建立的 Roofline/耗时模型）估算各阶段延迟。
 4. **计算端到端单轮耗时（`d_cost`）**：
    * **同一个共置组（Colocated Set）内**的模型如果处于同一阶段，它们分时串行执行，耗时**相加（`+`）**；
    * **不同共置组**的模型在同一阶段可以并行执行，该阶段总耗时取各组的**最大值（`max`）**。
@@ -410,7 +413,7 @@ HybridFlow 巧妙改变了生成阶段 TP/PP 组的选卡规则——**按步长
 ![Figure 11: Safe-RLHF throughput](./images/hybridflow/fig11_saferlhf_throughput.png)
 
 **三组端到端实验的核心解读**：
-1. **全面大幅领先**：绿色柱子（HybridFlow）在 7B、13B、34B、70B 以及从 8 卡到 128 卡的**所有测试点上均取得最高吞吐量**，整体实现 **$1.53\times \sim 20.57\times$** 的加速比：
+1. **全面大幅领先**：绿色柱子（HybridFlow）在 7B、13B、34B、70B 以及从 8 卡到 128 卡的**所有测试点上均取得最高吞吐量**，整体实现 **1.53× ~ 20.57×** 的加速比：
    * 在 **PPO（Figure 9）** 上，相比 DeepSpeed-Chat 平均提速 **3.67×**（最高 7.84×），相比 OpenRLHF 平均提速 **3.25×**（最高 5.93×），相比 NeMo-Aligner 平均提速 **12.52×**（最高 **20.57×**）。
    * 在 **70B 大模型**上优势最为惊人，PPO 平均提速达 **9.64×**：一方面因为 HybridFlow 比 DS-Chat 和 OpenRLHF 分别减少了高达 **71.2%** 和 **89.1%** 的阶段切换开销；另一方面 DS-Chat/OpenRLHF 训练使用 ZeRO-3 会引发大量跨机通信。
    * **NeMo-Aligner 为什么特别慢？** 因为它在生成阶段缺少 KVCache（及高效推理引擎），导致生成阶段占用了整个 RLHF 迭代高达 **81.2%** 的时间。
@@ -442,8 +445,8 @@ HybridFlow 巧妙改变了生成阶段 TP/PP 组的选卡规则——**按步长
 ![Figure 15: Time breakdown on different generation parallel sizes](./images/hybridflow/fig15_gen_parallel_breakdown.png)
 
 * **Figure 15（生成阶段不同 TP 切分大小的时间拆解）**：
-  * 在 16 卡上固定训练并行度为 `1-8-2`（$T=8$），改变生成阶段张量并行度 $T_g$ 从 8 降到 1（相应微数据并行副本数 $D_g = 8 / T_g$ 从 1 增到 8）。
+  * 在 16 卡上固定训练并行度为 `1-8-2`（ `T=8` ），改变生成阶段张量并行度 `T_g` 从 8 降到 1（相应微数据并行副本数 `D_g = 8 / T_g` 从 1 增到 8）。
   * **核心发现**：
-    1. 如果像 NeMo-Aligner 那样在生成阶段硬用和训练一样的 $T_g=8, D_g=1$，生成耗时（蓝色柱）是最长的！
-    2. 减小 $T_g$、增大 $D_g$ 可以大幅压低生成耗时：7B 模型在 **$T_g=2, D_g=4$** 时最优（生成延迟降低 **60.3%**）；13B 模型在 **$T_g=4, D_g=2$** 时最优（生成延迟降低 **36.4%**）。
-    3. **为什么 $T_g$ 不是越小越好（例如 $T_g=1$ 反而变慢）？** 因为 $T_g$ 太小时，每张卡上需要承载的 KVCache 显存比例变大，挤占了可用并发 Batch Size，反而导致吞吐下降。这进一步证明了 **3D-HybridEngine 支持在训练和生成阶段独立调节不同并行度** 的必要性。
+    1. 如果像 NeMo-Aligner 那样在生成阶段硬用和训练一样的 `T_g=8, D_g=1` ，生成耗时（蓝色柱）是最长的！
+    2. 减小 `T_g` 、增大 `D_g` 可以大幅压低生成耗时：7B 模型在 **`T_g=2, D_g=4`** 时最优（生成延迟降低 **60.3%**）；13B 模型在 **`T_g=4, D_g=2`** 时最优（生成延迟降低 **36.4%**）。
+    3. **为什么 `T_g` 不是越小越好（例如 `T_g=1` 反而变慢）？** 因为 `T_g` 太小时，每张卡上需要承载的 KVCache 显存比例变大，挤占了可用并发 Batch Size，反而导致吞吐下降。这进一步证明了 **3D-HybridEngine 支持在训练和生成阶段独立调节不同并行度** 的必要性。
